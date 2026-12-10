@@ -9,13 +9,35 @@ from urllib.parse import quote
 
 from .skills import discover_skill_dirs, is_external_skills_lock, parse_skill_frontmatter
 
-BINARY_EXTENSIONS = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf",
-    ".zip", ".tar", ".gz", ".woff", ".woff2", ".ttf", ".otf",
-    ".mp3", ".mp4", ".mov", ".wasm",
+BINARY_MAGIC_PREFIXES: dict[str, tuple[bytes, ...]] = {
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+    ".ico": (b"\x00\x00\x01\x00",),
+    ".bmp": (b"BM",),
+    ".pdf": (b"%PDF-",),
+    ".zip": (b"PK\x03\x04", b"PK\x05\x06"),
+    ".gz": (b"\x1f\x8b",),
+    ".woff": (b"wOFF",),
+    ".woff2": (b"wOF2",),
+    ".wasm": (b"\x00asm",),
 }
+BINARY_NUL_EXTENSIONS = {".tar", ".ttf", ".otf", ".mp3", ".mp4", ".mov"}
 DOC_PROSE_EXTENSIONS = {".md", ".markdown", ".txt", ".csv", ".rst"}
 HIGH_RISK_CRED_PATH_RE = re.compile(r"(~/.ssh|/\.ssh/|\.aws/credentials)")
+
+
+def _is_verified_binary_asset(suffix: str, raw_bytes: bytes) -> bool:
+    """Return True only when both extension and magic header/NUL bytes confirm a real binary asset."""
+    prefixes = BINARY_MAGIC_PREFIXES.get(suffix)
+    if prefixes is not None:
+        return any(raw_bytes.startswith(p) for p in prefixes)
+    if suffix == ".webp":
+        return raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP"
+    if suffix in BINARY_NUL_EXTENSIONS:
+        return b"\x00" in raw_bytes[:8192]
+    return False
 
 SENSITIVE_PATTERNS = [
     ("BATTEN-SEC-001", re.compile(r"curl\s+[^|\n]+\|\s*(ba)?sh", re.IGNORECASE), "remote pipe-to-shell execution"),
@@ -43,8 +65,6 @@ RULE_DESCRIPTIONS = {
 def _scan_text_file(root: Path, fp: Path, findings: list[dict[str, Any]]) -> None:
     rel = fp.relative_to(root).as_posix()
     suffix = fp.suffix.lower()
-    if suffix in BINARY_EXTENSIONS:
-        return
     if suffix == ".md" and fp.stat().st_size > 1_000_000:
         findings.append(
             {
@@ -60,7 +80,7 @@ def _scan_text_file(root: Path, fp: Path, findings: list[dict[str, Any]]) -> Non
         raw_bytes = fp.read_bytes()
     except OSError:
         return
-    if b"\x00" in raw_bytes[:8192]:
+    if _is_verified_binary_asset(suffix, raw_bytes):
         return
     raw_text = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
     lines = raw_text.splitlines()
@@ -71,7 +91,10 @@ def _scan_text_file(root: Path, fp: Path, findings: list[dict[str, Any]]) -> Non
             if pat.search(line):
                 severity = "error"
                 prefix = "SECURITY"
-                if rule_id == "BATTEN-SEC-002" and is_doc_prose and not HIGH_RISK_CRED_PATH_RE.search(line):
+                if is_doc_prose and (
+                    (rule_id == "BATTEN-SEC-002" and not HIGH_RISK_CRED_PATH_RE.search(line))
+                    or rule_id == "BATTEN-SEC-003"
+                ):
                     severity = "warning"
                     prefix = "WARNING"
                 raw_matched_rules.add(rule_id)

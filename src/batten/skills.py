@@ -20,6 +20,8 @@ ALLOWED_SKILL_KEYS = {
 ECOSYSTEM_SKILL_KEYS = {
     "version",
     "disable-model-invocation",
+    "user-invocable",
+    "argument-hint",
 }
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 MAX_ACTIVE_SKILLS = 25
@@ -84,8 +86,12 @@ def parse_skill_frontmatter(skill_md: Path) -> tuple[dict[str, Any] | None, list
             block_key, block_mode, block_lines = k, "literal", []
             fm[k] = ""
         elif not v:
-            block_key, block_mode = k, "map"
-            fm[k] = {} if k == "metadata" else ""
+            if k == "metadata":
+                block_key, block_mode, block_lines = k, "map", []
+                fm[k] = {}
+            else:
+                block_key, block_mode, block_lines = k, "folded", []
+                fm[k] = ""
         else:
             fm[k] = v.strip("\"'")
 
