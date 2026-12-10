@@ -23,7 +23,7 @@ RULE_DESCRIPTIONS = {
     "BATTEN-SEC-003": "Secret environment variable reference detected.",
     "BATTEN-SEC-004": "Prompt injection phrase detected.",
     "BATTEN-SEC-005": "Hidden zero-width or bidi Unicode character detected.",
-    "BATTEN-SEC-006": "Symlink forbidden inside skill tree.",
+    "BATTEN-SEC-006": "Symlink forbidden inside governed skill, hook, or instruction surface.",
     "BATTEN-SEC-007": "Bundled scripts/ present without explicit allowed-tools scope.",
     "BATTEN-SEC-008": "Undeclared shell capability relative to skill policy.",
     "BATTEN-SEC-009": "Markdown file exceeds 1 MB cap (possible scanner-evasion padding).",
@@ -50,9 +50,11 @@ def _scan_text_file(root: Path, fp: Path, findings: list[dict[str, Any]]) -> Non
         lines = raw_text.splitlines()
     except OSError:
         return
+    raw_matched_rules: set[str] = set()
     for idx, line in enumerate(lines, 1):
         for rule_id, pat, reason in SENSITIVE_PATTERNS:
             if pat.search(line):
+                raw_matched_rules.add(rule_id)
                 findings.append(
                     {
                         "rule_id": rule_id,
@@ -62,6 +64,44 @@ def _scan_text_file(root: Path, fp: Path, findings: list[dict[str, Any]]) -> Non
                         "message": f"SECURITY {rel}:{idx}: {reason}",
                     }
                 )
+
+    if fp.suffix.lower() == ".json":
+        try:
+            parsed_json = json.loads(raw_text)
+        except json.JSONDecodeError:
+            parsed_json = None
+        if parsed_json is not None:
+            decoded_strings: list[str] = []
+
+            def _collect_strings(obj: Any) -> None:
+                if isinstance(obj, str):
+                    decoded_strings.append(obj)
+                elif isinstance(obj, dict):
+                    for k, v in obj.items():
+                        if isinstance(k, str):
+                            decoded_strings.append(k)
+                        _collect_strings(v)
+                elif isinstance(obj, list):
+                    for item in obj:
+                        _collect_strings(item)
+
+            _collect_strings(parsed_json)
+            decoded_seen: set[str] = set()
+            for text_val in decoded_strings:
+                for rule_id, pat, reason in SENSITIVE_PATTERNS:
+                    if rule_id in raw_matched_rules or rule_id in decoded_seen:
+                        continue
+                    if pat.search(text_val):
+                        decoded_seen.add(rule_id)
+                        findings.append(
+                            {
+                                "rule_id": rule_id,
+                                "severity": "error",
+                                "file": rel,
+                                "line": 1,
+                                "message": f"SECURITY {rel}:1: {reason} (in decoded JSON string)",
+                            }
+                        )
 
 
 def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
@@ -148,7 +188,7 @@ def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
             if fp.is_file():
                 _scan_text_file(root, fp, findings)
 
-    # 2. Scan repo hooks (hooks.yaml, native hook configs, and scripts/hooks/)
+    # 2. Scan repo hooks (hooks.yaml, native hook configs across all supported harnesses, and scripts/hooks/)
     hook_files = [
         root / "hooks.yaml",
         root / ".claude" / "settings.json",
@@ -158,28 +198,78 @@ def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
         root / ".gemini" / "settings.json",
         root / ".gemini" / "settings.hooks.json",
         root / ".cursor" / "hooks.json",
+        root / ".windsurf" / "hooks.json",
         root / "lefthook.yml",
     ]
+    for hook_dir in (root / ".github" / "hooks", root / ".kiro" / "hooks"):
+        if hook_dir.is_dir():
+            hook_files.extend(sorted(hook_dir.glob("*.json")))
     for hf in hook_files:
-        if hf.is_file() and not hf.is_symlink():
+        if hf.is_symlink():
+            rel_hf = hf.relative_to(root).as_posix()
+            findings.append(
+                {
+                    "rule_id": "BATTEN-SEC-006",
+                    "severity": "error",
+                    "file": rel_hf,
+                    "line": 1,
+                    "message": f"SECURITY {rel_hf}: symlink forbidden in hook surface",
+                }
+            )
+        elif hf.is_file():
             _scan_text_file(root, hf, findings)
     hooks_scripts_dir = root / "scripts" / "hooks"
     if hooks_scripts_dir.is_dir():
         for fp in sorted(hooks_scripts_dir.rglob("*")):
-            if fp.is_file() and not fp.is_symlink():
+            if fp.is_symlink():
+                rel_fp = fp.relative_to(root).as_posix()
+                findings.append(
+                    {
+                        "rule_id": "BATTEN-SEC-006",
+                        "severity": "error",
+                        "file": rel_fp,
+                        "line": 1,
+                        "message": f"SECURITY {rel_fp}: symlink forbidden in scripts/hooks",
+                    }
+                )
+            elif fp.is_file():
                 _scan_text_file(root, fp, findings)
 
-    # 2b. Scan context & invariant docs for prompt injection, hidden bidi/zero-width Unicode, and >1 MB padding
-    doc_candidates: list[Path] = [root / "AGENTS.src.md", root / "AGENTS.md"]
-    inv_dir = root / "batten" / "invariants"
-    if inv_dir.is_dir():
-        doc_candidates.extend(sorted(inv_dir.rglob("*.md")))
-    doc_only_rules = {"BATTEN-SEC-004", "BATTEN-SEC-005", "BATTEN-SEC-009"}
-    for dp in doc_candidates:
-        if dp.is_file() and not dp.is_symlink():
-            doc_findings: list[dict[str, Any]] = []
-            _scan_text_file(root, dp, doc_findings)
-            findings.extend(f for f in doc_findings if f["rule_id"] in doc_only_rules)
+    # 2b. Scan context, instruction, & invariant docs for prompt injection, hidden bidi/zero-width Unicode, >1 MB padding, and pipe-to-shell in instruction docs
+    context_docs: list[Path] = [root / "AGENTS.src.md", root / "AGENTS.md"]
+    if (root / "batten" / "invariants").is_dir():
+        context_docs.extend(sorted((root / "batten" / "invariants").rglob("*.md")))
+    instruction_docs: list[Path] = [
+        root / ".github" / "copilot-instructions.md",
+        root / ".junie" / "guidelines.md",
+    ]
+    for doc_dir, pattern in (
+        (root / ".github" / "instructions", "*.instructions.md"),
+        (root / ".windsurf" / "rules", "*.md"),
+        (root / ".kiro" / "steering", "*.md"),
+    ):
+        if doc_dir.is_dir():
+            instruction_docs.extend(sorted(doc_dir.rglob(pattern)))
+
+    context_doc_rules = {"BATTEN-SEC-004", "BATTEN-SEC-005", "BATTEN-SEC-009"}
+    instruction_doc_rules = {"BATTEN-SEC-001", "BATTEN-SEC-004", "BATTEN-SEC-005", "BATTEN-SEC-009"}
+    for docs_list, allowed_rules in ((context_docs, context_doc_rules), (instruction_docs, instruction_doc_rules)):
+        for dp in docs_list:
+            if dp.is_symlink():
+                rel_dp = dp.relative_to(root).as_posix()
+                findings.append(
+                    {
+                        "rule_id": "BATTEN-SEC-006",
+                        "severity": "error",
+                        "file": rel_dp,
+                        "line": 1,
+                        "message": f"SECURITY {rel_dp}: symlink forbidden in governed doc surface",
+                    }
+                )
+            elif dp.is_file():
+                doc_findings: list[dict[str, Any]] = []
+                _scan_text_file(root, dp, doc_findings)
+                findings.extend(f for f in doc_findings if f["rule_id"] in allowed_rules)
 
     # 3. Advisory: pairwise skill trigger-collision check (warning, not security error)
     skill_trigrams: list[tuple[str, str, set[str]]] = []

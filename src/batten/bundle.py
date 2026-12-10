@@ -18,6 +18,8 @@ MODULE_ORDER = [
     "worktree.py",
     "readiness.py",
     "evidence.py",
+    "doctor.py",
+    "mcp_server.py",
     "bundle.py",
     "cli.py",
 ]
@@ -95,6 +97,6 @@ def build_single_file_bundle(root: Path, out_path: Path) -> Path:
     ]
 
     bundle_text = "\n".join(header) + "\n\n".join(body_parts) + "\n".join(footer)
-    out_path.write_text(bundle_text, encoding="utf-8")
+    out_path.write_text(bundle_text, encoding="utf-8", newline="\n")
     os.chmod(out_path, 0o755)
     return out_path
