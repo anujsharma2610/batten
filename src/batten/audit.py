@@ -27,17 +27,37 @@ ACTIONABLE_CRED_RE = re.compile(
 )
 
 
+def _is_strict_png(raw_bytes: bytes) -> bool:
+    """Validate PNG signature and exact chunk stream terminating at IEND with zero trailing bytes."""
+    if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    pos = 8
+    n = len(raw_bytes)
+    while pos + 12 <= n:
+        length = int.from_bytes(raw_bytes[pos : pos + 4], "big")
+        chunk_type = raw_bytes[pos + 4 : pos + 8]
+        next_pos = pos + 12 + length
+        if next_pos > n:
+            return False
+        if chunk_type == b"IEND":
+            return length == 0 and next_pos == n
+        pos = next_pos
+    return False
+
+
 def _classify_binary_asset(fp: Path, raw_bytes: bytes) -> str | None:
-    """Return 'passive_media', 'uninspected_container', or None (must scan as text)."""
+    """Return 'passive_media', 'uninspected_container', 'disguised_double_ext', 'malformed_png', or None."""
     suffixes = [s.lower() for s in fp.suffixes]
     if not suffixes:
         return None
     suffix = suffixes[-1]
     if len(suffixes) >= 2 and suffixes[-2] in DOUBLE_EXT_SCRIPT_SUFFIXES:
-        return None
+        return "disguised_double_ext"
     if suffix == ".png":
-        if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n") and b"IEND" in raw_bytes[-16:]:
+        if _is_strict_png(raw_bytes):
             return "passive_media"
+        if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "malformed_png"
         return None
     if suffix in (".jpg", ".jpeg"):
         if raw_bytes.startswith(b"\xff\xd8\xff") and raw_bytes.rstrip().endswith(b"\xff\xd9"):
@@ -126,18 +146,50 @@ def _scan_text_file(root: Path, fp: Path, findings: list[dict[str, Any]]) -> Non
     except OSError:
         return
     asset_kind = _classify_binary_asset(fp, raw_bytes)
-    if asset_kind is not None:
-        if rel_parts & EXECUTABLE_DIR_NAMES:
+    if asset_kind == "disguised_double_ext":
+        findings.append(
+            {
+                "rule_id": "BATTEN-SEC-010",
+                "severity": "error",
+                "file": rel,
+                "line": 1,
+                "message": f"SECURITY {rel}:1: disguised double-extension script asset forbidden",
+            }
+        )
+        return
+    if asset_kind == "malformed_png":
+        findings.append(
+            {
+                "rule_id": "BATTEN-SEC-010",
+                "severity": "error",
+                "file": rel,
+                "line": 1,
+                "message": f"SECURITY {rel}:1: malformed PNG or trailing data after IEND chunk",
+            }
+        )
+        return
+    if rel_parts & EXECUTABLE_DIR_NAMES:
+        is_non_utf8 = False
+        if asset_kind is None:
+            if b"\x00" in raw_bytes[:8192]:
+                is_non_utf8 = True
+            else:
+                try:
+                    raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    is_non_utf8 = True
+        if asset_kind is not None or is_non_utf8:
             findings.append(
                 {
                     "rule_id": "BATTEN-SEC-010",
                     "severity": "error",
                     "file": rel,
                     "line": 1,
-                    "message": f"SECURITY {rel}:1: opaque binary asset forbidden in executable directory",
+                    "message": f"SECURITY {rel}:1: opaque or non-UTF-8 binary asset forbidden in executable directory",
                 }
             )
             return
+    if asset_kind is not None:
         if asset_kind == "uninspected_container":
             findings.append(
                 {
