@@ -95,8 +95,13 @@ def _call_mcp_tool(root: Path, name: str, arguments: dict[str, Any]) -> tuple[st
             if not isinstance(paths_arg, list) or not all(isinstance(p, str) for p in paths_arg):
                 return "Invalid 'paths': expected list of strings.", True
         diff_ref = arguments.get("diff")
-        if diff_ref is not None and not isinstance(diff_ref, str):
-            return "Invalid 'diff': expected string.", True
+        if diff_ref is not None:
+            if not isinstance(diff_ref, str):
+                return "Invalid 'diff': expected string.", True
+            if diff_ref.strip():
+                diff_err = validate_diff_ref(root, diff_ref)
+                if diff_err:
+                    return diff_err, True
         paths, matched = resolve_context_invariants(root, paths=paths_arg or None, diff_ref=diff_ref)
         if arguments.get("prime"):
             cont_path = root / ".agent" / "CONTINUITY.md"
@@ -178,6 +183,13 @@ def handle_mcp_request(root: Path, message: dict[str, Any]) -> dict[str, Any] | 
     req_id = message.get("id")
     method = message.get("method")
     params = message.get("params") if isinstance(message.get("params"), dict) else {}
+
+    if message.get("jsonrpc") != "2.0":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'"},
+        }
 
     if not isinstance(method, str):
         return {

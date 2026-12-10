@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -37,10 +38,15 @@ SECRET_CONTENT_PATTERNS = [
 SHELL_TOOL_NAMES = {
     "bash",
     "shell",
+    "powershell",
+    "pwsh",
+    "cmd",
     "run_shell_command",
     "terminal",
     "execute_bash",
     "executebash",
+    "execute_pwsh",
+    "executepwsh",
     "execute_command",
     "run_command",
 }
@@ -351,7 +357,7 @@ def compile_hooks(root: Path, out_dir: Path, runner: str | None = None) -> list[
                     {
                         "name": hid,
                         "trigger": "PreToolUse",
-                        "matcher": "execute_bash|executeBash|bash|shell",
+                        "matcher": "execute_bash|executeBash|execute_pwsh|executePwsh|bash|shell|powershell",
                         "action": {"type": "command", "command": disp},
                     }
                 )
@@ -592,12 +598,51 @@ def _check_secret_guard(target_path: str | None, content: str) -> str | None:
     return None
 
 
-def _check_frozen_files(target_path: str, patterns: list[str]) -> str | None:
+def _is_case_insensitive_fs(cwd: Path) -> bool:
+    if os.path.normcase("A") == "a":
+        return True
+    try:
+        resolved = cwd.resolve()
+        for candidate in (resolved, *resolved.parents):
+            name = candidate.name
+            if name and any(ch.isalpha() for ch in name):
+                swapped = candidate.with_name(name.swapcase())
+                if swapped != candidate and swapped.exists() and candidate.samefile(swapped):
+                    return True
+                return False
+    except OSError:
+        return False
+    return False
+
+
+def _check_frozen_files(target_path: str, patterns: list[str], cwd: Path | None = None) -> str | None:
     norm = _strip_dot_slash(target_path.replace("\\", "/"))
+    case_insensitive = _is_case_insensitive_fs(cwd) if cwd is not None else (os.path.normcase("A") == "a")
+    target_disk = (cwd / norm) if cwd is not None else None
+    target_exists = False
+    if target_disk is not None:
+        try:
+            target_exists = target_disk.exists()
+        except OSError:
+            target_exists = False
     for pat in patterns:
         norm_pat = _strip_dot_slash(pat.replace("\\", "/"))
-        if fnmatch.fnmatch(norm, norm_pat) or norm == norm_pat:
+        if fnmatch.fnmatchcase(norm, norm_pat) or norm == norm_pat:
             return f"Blocked edit to frozen file '{norm}' (matched '{norm_pat}')"
+        if case_insensitive and (fnmatch.fnmatchcase(norm.lower(), norm_pat.lower()) or norm.lower() == norm_pat.lower()):
+            return f"Blocked edit to frozen file '{norm}' (matched '{norm_pat}')"
+        if target_exists and cwd is not None and target_disk is not None:
+            try:
+                if any(ch in norm_pat for ch in "*?["):
+                    for matched_path in cwd.glob(norm_pat):
+                        if matched_path.exists() and target_disk.samefile(matched_path):
+                            return f"Blocked edit to frozen file '{norm}' (matched '{norm_pat}')"
+                else:
+                    literal_path = cwd / norm_pat
+                    if literal_path.exists() and target_disk.samefile(literal_path):
+                        return f"Blocked edit to frozen file '{norm}' (matched '{norm_pat}')"
+            except OSError:
+                pass
     return None
 
 
@@ -609,20 +654,20 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
         try:
             parsed = json.loads(stdin_text)
             if not isinstance(parsed, dict):
-                return _deny(adapter, "Hook payload must be a JSON object.")
+                return _deny(adapter, "Hook payload must be a JSON object.", phase=phase)
             payload = parsed
         except json.JSONDecodeError as exc:
-            return _deny(adapter, f"Malformed hook JSON payload (fail-closed): {exc}")
+            return _deny(adapter, f"Malformed hook JSON payload (fail-closed): {exc}", phase=phase)
     elif phase in {"pre_shell", "pre_write"}:
-        return _deny(adapter, f"Empty {phase} hook payload (fail-closed).")
+        return _deny(adapter, f"Empty {phase} hook payload (fail-closed).", phase=phase)
 
     raw_tool_name = payload.get("toolName") if isinstance(payload.get("toolName"), str) else payload.get("tool_name")
     tool_name = raw_tool_name.strip().lower() if isinstance(raw_tool_name, str) and raw_tool_name.strip() else ""
     if tool_name:
         if phase == "pre_shell" and tool_name not in SHELL_TOOL_NAMES:
-            return _allow(adapter)
+            return _allow(adapter, phase=phase)
         if phase in {"pre_write", "post_edit"} and tool_name not in WRITE_TOOL_NAMES:
-            return _allow(adapter)
+            return _allow(adapter, phase=phase)
 
     tool_input = _extract_payload_input(payload)
 
@@ -636,9 +681,9 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
             else tool_input.get("command_line")
         )
         if not isinstance(shell_cmd, str) or not shell_cmd.strip():
-            return _deny(adapter, "Missing shell command in pre_shell payload (fail-closed).")
+            return _deny(adapter, "Missing shell command in pre_shell payload (fail-closed).", phase=phase)
         if DANGEROUS_SHELL_RE.search(shell_cmd):
-            return _deny(adapter, f"Blocked dangerous shell command: {shell_cmd}")
+            return _deny(adapter, f"Blocked dangerous shell command: {shell_cmd}", phase=phase)
 
     # Built-in pre_write / post_edit guards
     builtin = command[0] if command else ""
@@ -646,32 +691,34 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
         target_path = _extract_target_path(tool_input, payload, cwd)
         content = _extract_write_content(tool_input, payload)
         if phase == "pre_write" and not target_path and not content:
-            return _deny(adapter, "Missing file path or content in pre_write payload (fail-closed).")
+            return _deny(adapter, "Missing file path or content in pre_write payload (fail-closed).", phase=phase)
         reason = _check_secret_guard(target_path, content)
         if reason:
-            return _deny(adapter, reason)
-        return _allow(adapter)
+            return _deny(adapter, reason, phase=phase)
+        return _allow(adapter, phase=phase)
 
     if builtin == "builtin:frozen-files":
         patterns = command[1:]
         if not patterns:
-            return _deny(adapter, "builtin:frozen-files requires at least one path or glob pattern.")
+            return _deny(adapter, "builtin:frozen-files requires at least one path or glob pattern.", phase=phase)
         target_path = _extract_target_path(tool_input, payload, cwd)
         if not target_path:
-            return _deny(adapter, "Missing file path in pre_write payload for frozen-files check (fail-closed).")
-        reason = _check_frozen_files(target_path, patterns)
+            return _deny(adapter, "Missing file path in pre_write payload for frozen-files check (fail-closed).", phase=phase)
+        reason = _check_frozen_files(target_path, patterns, cwd=cwd)
         if reason:
-            return _deny(adapter, reason)
-        return _allow(adapter)
+            return _deny(adapter, reason, phase=phase)
+        return _allow(adapter, phase=phase)
 
     if builtin == "builtin:context-inject":
         target_path = _extract_target_path(tool_input, payload, cwd)
+        if phase == "pre_write" and not target_path:
+            return _deny(adapter, "Missing file path in pre_write payload for context-inject (fail-closed).", phase=phase)
         if target_path:
             paths, matched = resolve_context_invariants(cwd, paths=[target_path])
             if matched:
                 md = format_context_markdown(paths, matched)
-                return _allow(adapter, extra_context=md)
-        return _allow(adapter)
+                return _allow(adapter, extra_context=md, phase=phase)
+        return _allow(adapter, phase=phase)
 
     # Run user-configured verifier command (skip if command is just built-in shell guard)
     if command and command != ["builtin:shell-guard"]:
@@ -685,15 +732,15 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
                 timeout=120,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return _deny(adapter, f"Hook verifier failed to execute (fail-closed): {exc}")
+            return _deny(adapter, f"Hook verifier failed to execute (fail-closed): {exc}", phase=phase)
         if proc.returncode != 0:
             reason = (proc.stderr or proc.stdout or f"hook exited with {proc.returncode}").strip()
-            return _deny(adapter, reason)
+            return _deny(adapter, reason, phase=phase)
 
-    return _allow(adapter)
+    return _allow(adapter, phase=phase)
 
 
-def _allow(adapter: str, extra_context: str = "") -> tuple[int, str, str]:
+def _allow(adapter: str, extra_context: str = "", phase: str = "") -> tuple[int, str, str]:
     if adapter == "gemini":
         out: dict[str, Any] = {"decision": "allow"}
         if extra_context:
@@ -705,16 +752,20 @@ def _allow(adapter: str, extra_context: str = "") -> tuple[int, str, str]:
             out["additionalContext"] = extra_context
         return 0, json.dumps(out), ""
     if adapter == "copilot":
+        if phase == "pre_stop":
+            return 0, "{}", extra_context
         return 0, json.dumps({"permissionDecision": "allow"}), extra_context
     return 0, extra_context, ""
 
 
-def _deny(adapter: str, reason: str) -> tuple[int, str, str]:
+def _deny(adapter: str, reason: str, phase: str = "") -> tuple[int, str, str]:
     if adapter == "gemini":
         return 2, json.dumps({"decision": "deny", "reason": reason}), ""
     if adapter == "cursor":
         return 2, json.dumps({"permission": "deny", "userMessage": reason}), ""
     if adapter == "copilot":
+        if phase == "pre_stop":
+            return 2, json.dumps({"decision": "block", "reason": reason or "Stop hook check failed."}), ""
         return 2, json.dumps({"permissionDecision": "deny", "permissionDecisionReason": reason}), ""
     # Claude Code, Codex CLI, Windsurf, Kiro: exit 2 + stderr message blocks execution
     return 2, "", f"batten hook denied: {reason}"

@@ -84,10 +84,36 @@ def run_doctor(root: Path) -> dict[str, Any]:
                     if not isinstance(data, dict):
                         invalid_targets.append(f"{t} ({rel}: root must be a JSON object)")
                     elif t == "kiro":
-                        if data.get("version") != "v1" or not isinstance(data.get("hooks"), list):
+                        khooks = data.get("hooks")
+                        expected_kiro = [h for h in parsed if "kiro" in h.get("targets", [])]
+                        if data.get("version") != "v1" or not isinstance(khooks, list):
                             invalid_targets.append(f"{t} ({rel}: expected version 'v1' and hooks list)")
-                    elif not isinstance(data.get("hooks"), dict):
-                        invalid_targets.append(f"{t} ({rel}: missing 'hooks' object)")
+                        elif len(khooks) < len(expected_kiro):
+                            invalid_targets.append(
+                                f"{t} ({rel}: expected at least {len(expected_kiro)} hook(s), found {len(khooks)})"
+                            )
+                        else:
+                            valid_triggers = {"PreToolUse", "PostToolUse", "PostFileSave", "Stop"}
+                            bad_entry = False
+                            for item in khooks:
+                                if (
+                                    not isinstance(item, dict)
+                                    or not isinstance(item.get("name"), str)
+                                    or not item["name"].strip()
+                                    or item.get("trigger") not in valid_triggers
+                                    or not isinstance(item.get("action"), dict)
+                                    or item["action"].get("type") != "command"
+                                    or not isinstance(item["action"].get("command"), str)
+                                    or not item["action"]["command"].strip()
+                                ):
+                                    bad_entry = True
+                                    break
+                            if bad_entry:
+                                invalid_targets.append(
+                                    f"{t} ({rel}: hook entries must have name, valid trigger, and command action)"
+                                )
+                    elif not isinstance(data.get("hooks"), dict) or not data.get("hooks"):
+                        invalid_targets.append(f"{t} ({rel}: missing non-empty 'hooks' object)")
             issues: list[str] = []
             if missing_targets:
                 issues.append(f"uncompiled hook targets: {', '.join(missing_targets)} (run `batten compile`)")

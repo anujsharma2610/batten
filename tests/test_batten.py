@@ -1348,6 +1348,67 @@ class TestBattenV6(unittest.TestCase):
         self.assertEqual(out_msgs[3]["error"]["code"], -32600)
         self.assertEqual(out_msgs[4], [{"jsonrpc": "2.0", "id": 4, "result": {}}])
 
+        # 7. Round-2 red-team regressions: Copilot agentStop decision, case-aware frozen-files, Windows shell tools, doctor Kiro record validation, context-inject {}, MCP jsonrpc version & diff validation
+        with tempfile.TemporaryDirectory() as tmp2:
+            r2 = Path(tmp2)
+            (r2 / "src" / "frozen").mkdir(parents=True)
+            (r2 / "src" / "frozen" / "Gallery.tsx").write_text("export const G = 1;\n", encoding="utf-8")
+
+            # Copilot agentStop allow -> {} ; deny -> {"decision": "block", "reason": ...}
+            rc_stop_ok, out_stop_ok, _ = hooks.dispatch_hook(
+                "copilot", "pre_stop", [sys.executable, "-c", "import sys; sys.exit(0)"], '{"stopReason":"end_turn"}', r2
+            )
+            self.assertEqual(rc_stop_ok, 0)
+            self.assertEqual(json.loads(out_stop_ok), {})
+            rc_stop_bad, out_stop_bad, _ = hooks.dispatch_hook(
+                "copilot", "pre_stop", [sys.executable, "-c", "import sys; print('drift found', file=sys.stderr); sys.exit(1)"], '{"stopReason":"end_turn"}', r2
+            )
+            self.assertEqual(rc_stop_bad, 2)
+            stop_json = json.loads(out_stop_bad)
+            self.assertEqual(stop_json["decision"], "block")
+            self.assertIn("drift found", stop_json["reason"])
+
+            # Frozen-files blocks case-variant resolving to same file on case-insensitive volumes
+            if (r2 / "SRC" / "FROZEN" / "GALLERY.TSX").exists():
+                rc_case, _, _ = hooks.dispatch_hook(
+                    "copilot", "pre_write", ["builtin:frozen-files", "src/frozen/*.tsx"],
+                    json.dumps({"toolName": "edit", "toolArgs": {"path": "SRC/FROZEN/GALLERY.TSX"}}), r2
+                )
+                self.assertEqual(rc_case, 2)
+
+            # Windows shell tools (powershell, execute_pwsh) enforced in pre_shell & Kiro matcher
+            for win_tool in ("powershell", "execute_pwsh"):
+                rc_win, _, _ = hooks.dispatch_hook(
+                    "copilot", "pre_shell", ["builtin:shell-guard"],
+                    json.dumps({"toolName": win_tool, "toolArgs": {"command": "rm -rf /"}}), r2
+                )
+                self.assertEqual(rc_win, 2)
+
+            # context-inject fails closed on {} during pre_write
+            rc_ctx_empty, _, _ = hooks.dispatch_hook("copilot", "pre_write", ["builtin:context-inject"], "{}", r2)
+            self.assertEqual(rc_ctx_empty, 2)
+
+            # doctor rejects empty/broken Kiro hook records
+            (r2 / "hooks.yaml").write_text(
+                "version: 1\nhooks:\n  - id: g\n    phase: pre_shell\n    command: builtin:shell-guard\n    targets: [kiro]\n",
+                encoding="utf-8",
+            )
+            hooks.compile_hooks(r2, r2)
+            kiro_data = json.loads((r2 / ".kiro" / "hooks" / "batten.json").read_text(encoding="utf-8"))
+            self.assertIn("execute_pwsh", kiro_data["hooks"][0]["matcher"])
+            for broken_payload in ('{"version":"v1","hooks":[{}]}', '{"version":"v1","hooks":[]}'):
+                (r2 / ".kiro" / "hooks" / "batten.json").write_text(broken_payload, encoding="utf-8")
+                self.assertFalse(doctor.run_doctor(r2)["ok"], f"doctor accepted {broken_payload}")
+
+        # MCP rejects jsonrpc != "2.0" and nonexistent diff ref in batten_context
+        bad_ver = mcp_server.handle_mcp_request(REPO_ROOT, {"jsonrpc": "1.0", "id": 99, "method": "ping"})
+        self.assertEqual(bad_ver["error"]["code"], -32600)
+        bad_diff = mcp_server.handle_mcp_request(
+            REPO_ROOT,
+            {"jsonrpc": "2.0", "id": 100, "method": "tools/call", "params": {"name": "batten_context", "arguments": {"diff": "no-such-git-ref-xyz"}}},
+        )
+        self.assertTrue(bad_diff["result"]["isError"])
+
 
 if __name__ == "__main__":
     unittest.main()
