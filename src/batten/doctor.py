@@ -1,6 +1,7 @@
 """Part 6c: Batten Doctor — single-command workspace, harness, drift, and lease health check."""
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -58,19 +59,42 @@ def run_doctor(root: Path) -> dict[str, Any]:
     else:
         add("context", "warn", "AGENTS.src.md not initialized (run `batten init`)")
 
-    # 3. Hooks compilation coverage
+    # 3. Hooks compilation coverage & compiled config syntax validation
     hooks_file = root / "hooks.yaml"
     if hooks_file.exists():
         try:
             parsed = parse_simple_hooks_yaml(hooks_file.read_text(encoding="utf-8"))
             declared_targets = sorted({t for h in parsed for t in h.get("targets", [])})
-            missing_targets = [
-                f"{t} ({TARGET_EXPECTED_FILES[t]})"
-                for t in declared_targets
-                if t in TARGET_EXPECTED_FILES and not (root / TARGET_EXPECTED_FILES[t]).exists()
-            ]
+            missing_targets: list[str] = []
+            invalid_targets: list[str] = []
+            for t in declared_targets:
+                rel = TARGET_EXPECTED_FILES.get(t)
+                if not rel:
+                    continue
+                tpath = root / rel
+                if not tpath.exists():
+                    missing_targets.append(f"{t} ({rel})")
+                    continue
+                if tpath.suffix == ".json":
+                    try:
+                        data = json.loads(tpath.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError) as exc:
+                        invalid_targets.append(f"{t} ({rel}: invalid JSON: {exc})")
+                        continue
+                    if not isinstance(data, dict):
+                        invalid_targets.append(f"{t} ({rel}: root must be a JSON object)")
+                    elif t == "kiro":
+                        if data.get("version") != "v1" or not isinstance(data.get("hooks"), list):
+                            invalid_targets.append(f"{t} ({rel}: expected version 'v1' and hooks list)")
+                    elif not isinstance(data.get("hooks"), dict):
+                        invalid_targets.append(f"{t} ({rel}: missing 'hooks' object)")
+            issues: list[str] = []
             if missing_targets:
-                add("hooks", "error", f"uncompiled hook targets: {', '.join(missing_targets)} (run `batten compile`)")
+                issues.append(f"uncompiled hook targets: {', '.join(missing_targets)} (run `batten compile`)")
+            if invalid_targets:
+                issues.append(f"invalid compiled hook configs: {', '.join(invalid_targets)}")
+            if issues:
+                add("hooks", "error", "; ".join(issues))
             else:
                 add("hooks", "ok", f"{len(parsed)} hook(s) compiled across {', '.join(declared_targets) or 'none'}")
         except ValueError as exc:

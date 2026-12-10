@@ -25,6 +25,7 @@ from .verify import check_tests_not_weakened
 from .worktree import acquire_lease, list_leases, release_lease
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
+SUPPORTED_PROTOCOL_VERSIONS = {"2025-03-26", "2024-11-05"}
 
 MCP_TOOLS: list[dict[str, Any]] = [
     {
@@ -90,9 +91,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
 def _call_mcp_tool(root: Path, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
     if name == "batten_context":
         paths_arg = arguments.get("paths")
-        if paths_arg is not None and not isinstance(paths_arg, list):
-            return "Invalid 'paths': expected list of strings.", True
+        if paths_arg is not None:
+            if not isinstance(paths_arg, list) or not all(isinstance(p, str) for p in paths_arg):
+                return "Invalid 'paths': expected list of strings.", True
         diff_ref = arguments.get("diff")
+        if diff_ref is not None and not isinstance(diff_ref, str):
+            return "Invalid 'diff': expected string.", True
         paths, matched = resolve_context_invariants(root, paths=paths_arg or None, diff_ref=diff_ref)
         if arguments.get("prime"):
             cont_path = root / ".agent" / "CONTINUITY.md"
@@ -155,8 +159,10 @@ def _call_mcp_tool(root: Path, name: str, arguments: dict[str, Any]) -> tuple[st
             owner = arguments.get("owner")
             if not isinstance(owner, str) or not owner.strip():
                 return "Missing required 'owner' for lease acquire.", True
-            ttl = int(arguments.get("ttl", 3600))
-            ok, msg = acquire_lease(root, resource, owner, ttl_seconds=ttl)
+            ttl_raw = arguments.get("ttl", 3600)
+            if isinstance(ttl_raw, bool) or not isinstance(ttl_raw, int) or ttl_raw <= 0:
+                return "Invalid 'ttl': expected positive integer.", True
+            ok, msg = acquire_lease(root, resource, owner, ttl_seconds=ttl_raw)
             return msg, not ok
         if action == "release":
             owner = arguments.get("owner")
@@ -180,13 +186,13 @@ def handle_mcp_request(root: Path, message: dict[str, Any]) -> dict[str, Any] | 
             "error": {"code": -32600, "message": "Invalid Request: missing method"},
         }
 
-    # Notifications have no id and expect no reply
-    if req_id is None and method.startswith("notifications/"):
+    # Per JSON-RPC 2.0, any request without an 'id' member is a notification and expects no reply
+    if "id" not in message:
         return None
 
     if method == "initialize":
         client_ver = params.get("protocolVersion")
-        ver = client_ver if isinstance(client_ver, str) and client_ver else MCP_PROTOCOL_VERSION
+        ver = client_ver if isinstance(client_ver, str) and client_ver in SUPPORTED_PROTOCOL_VERSIONS else MCP_PROTOCOL_VERSION
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -241,12 +247,30 @@ def serve_mcp_stdio(root: Path, stdin: TextIO | None = None, stdout: TextIO | No
             out_stream.write(json.dumps(err) + "\n")
             out_stream.flush()
             continue
-        if not isinstance(msg, dict):
-            err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}}
-            out_stream.write(json.dumps(err) + "\n")
-            out_stream.flush()
+        def _safe_handle(item: Any) -> dict[str, Any] | None:
+            if not isinstance(item, dict):
+                return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}}
+            try:
+                return handle_mcp_request(root, item)
+            except Exception as exc:  # pragma: no cover - defensive crash guard
+                return {
+                    "jsonrpc": "2.0",
+                    "id": item.get("id"),
+                    "error": {"code": -32603, "message": f"Internal error: {exc}"},
+                }
+
+        if isinstance(msg, list):
+            if not msg:
+                err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: empty batch"}}
+                out_stream.write(json.dumps(err) + "\n")
+                out_stream.flush()
+                continue
+            batch_resps = [r for r in (_safe_handle(item) for item in msg) if r is not None]
+            if batch_resps:
+                out_stream.write(json.dumps(batch_resps) + "\n")
+                out_stream.flush()
             continue
-        resp = handle_mcp_request(root, msg)
+        resp = _safe_handle(msg)
         if resp is not None:
             out_stream.write(json.dumps(resp) + "\n")
             out_stream.flush()
