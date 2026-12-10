@@ -348,11 +348,12 @@ def cmd_intent(args: argparse.Namespace) -> int:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    out_fmt = getattr(args, "output_format", "text")
+    raw_fmt = getattr(args, "output_format", None)
     as_json = getattr(args, "json", False)
-    if as_json and out_fmt != "text":
+    if as_json and raw_fmt is not None:
         print("✗ --json cannot be combined with --output-format", file=sys.stderr)
         return 2
+    out_fmt = raw_fmt or "text"
     root = Path(args.root).resolve()
     result = run_check_suite(root, diff_ref=args.diff, verify_invariants=args.verify_invariants)
     errors: list[str] = result["errors"]
@@ -365,6 +366,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             "note_count": len(notes),
             "errors": errors,
             "notes": notes,
+            "invariants_checked": result.get("invariants_checked", 0),
             "verifiers_run": result.get("verifiers_run", 0),
         }
         print(json.dumps(payload, indent=2))
@@ -388,12 +390,13 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
-    out_fmt = getattr(args, "output_format", "text")
+    raw_fmt = getattr(args, "output_format", None)
     as_json = getattr(args, "json", False)
-    selected = sum([bool(args.sarif), bool(as_json), out_fmt != "text"])
+    selected = sum([bool(args.sarif), bool(as_json), raw_fmt is not None])
     if selected > 1:
-        print("✗ --json, --sarif, and --output-format github are mutually exclusive", file=sys.stderr)
+        print("✗ --json, --sarif, and --output-format are mutually exclusive", file=sys.stderr)
         return 2
+    out_fmt = raw_fmt or "text"
     root = Path(args.root).resolve()
     detailed = audit_repo_detailed(root)
     errors = [f for f in detailed if f.get("severity", "error") == "error"]
@@ -727,13 +730,13 @@ def main() -> int:
     p_chk.add_argument("--diff", default=None, help="Git base ref for tests-not-weakened diff check")
     p_chk.add_argument("--verify-invariants", action="store_true", help="Execute bound verify: tests/commands for active invariants")
     p_chk.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-    p_chk.add_argument("--output-format", choices=["text", "github"], default="text", help="Output format (text or GitHub Actions annotations)")
+    p_chk.add_argument("--output-format", choices=["text", "github"], default=None, help="Output format (text or GitHub Actions annotations)")
     p_chk.set_defaults(func=cmd_check)
 
     p_aud = sub.add_parser("audit", help="Scan skills, hooks, and context/invariants for security risks (SARIF 2.1.0 & GitHub annotations)")
     p_aud.add_argument("--sarif", action="store_true", help="Emit SARIF 2.1.0 JSON for GitHub Code Scanning")
     p_aud.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-    p_aud.add_argument("--output-format", choices=["text", "github"], default="text", help="Output format (text or GitHub Actions annotations)")
+    p_aud.add_argument("--output-format", choices=["text", "github"], default=None, help="Output format (text or GitHub Actions annotations)")
     p_aud.set_defaults(func=cmd_audit)
 
     p_sk = sub.add_parser("skills", help="Inspect discovered skills, budgets, git tracking, and lock status")

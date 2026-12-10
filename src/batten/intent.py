@@ -779,6 +779,7 @@ def resolve_context_invariants(
     paths: list[str] | None = None,
     diff_ref: str | None = None,
     preloaded_invariants: dict[str, dict[str, Any]] | None = None,
+    preloaded_changeset: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Return (resolved_paths, matching_active_invariants) for progressive-disclosure agent orientation."""
     invariants = preloaded_invariants if preloaded_invariants is not None else load_invariants(root)[0]
@@ -806,7 +807,10 @@ def resolve_context_invariants(
         if not target_paths:
             return [], []
     else:
-        target_paths = _git_changed_paths(root, diff_ref)
+        if preloaded_changeset is not None:
+            target_paths = list(preloaded_changeset.get("all_changed", []))
+        else:
+            target_paths = _git_changed_paths(root, diff_ref)
         if not target_paths:
             # Explicit diff_ref with empty diff matches 0 invariants; absent scope returns all active invariants
             return [], ([] if diff_ref is not None else active)
@@ -901,13 +905,21 @@ def run_bound_invariant_verifiers_detailed(
     paths: list[str] | None = None,
     diff_ref: str | None = None,
     preloaded_invariants: dict[str, dict[str, Any]] | None = None,
+    preloaded_changeset: dict[str, Any] | None = None,
 ) -> tuple[list[str], int]:
     """Execute bound verify: targets serially with BATTEN_CHANGESET_FILE and normalized timeout/spawn errors."""
-    changeset, cs_err = resolve_git_changeset(root, diff_ref)
-    if cs_err:
-        return [cs_err], 0
+    if preloaded_changeset is not None:
+        changeset = preloaded_changeset
+    else:
+        changeset, cs_err = resolve_git_changeset(root, diff_ref)
+        if cs_err:
+            return [cs_err], 0
     _, matched = resolve_context_invariants(
-        root, paths=paths, diff_ref=diff_ref, preloaded_invariants=preloaded_invariants
+        root,
+        paths=paths,
+        diff_ref=diff_ref,
+        preloaded_invariants=preloaded_invariants,
+        preloaded_changeset=changeset,
     )
     errors: list[str] = []
     seen_targets: set[tuple[str, str]] = set()

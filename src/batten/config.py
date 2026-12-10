@@ -16,8 +16,11 @@ def load_batten_config(root: Path) -> tuple[dict[str, int], list[str]]:
         "max_active_skills": DEFAULT_MAX_ACTIVE_SKILLS,
         "max_skill_meta_chars": DEFAULT_MAX_SKILL_META_CHARS,
     }
-    cfg_path = root / ".batten" / "config.json"
-    if not cfg_path.exists():
+    batten_dir = root / ".batten"
+    cfg_path = batten_dir / "config.json"
+    if batten_dir.is_symlink():
+        return defaults, [".batten: symlinked config directory forbidden"]
+    if not cfg_path.exists() and not cfg_path.is_symlink():
         return defaults, []
     if cfg_path.is_symlink() or not cfg_path.is_file():
         return defaults, [f"{cfg_path.relative_to(root).as_posix()}: config must be a regular non-symlink file"]

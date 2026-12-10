@@ -2030,11 +2030,13 @@ class TestBattenV6(unittest.TestCase):
             self.assertFalse(aud_fail_obj["ok"])
             self.assertGreaterEqual(aud_fail_obj["error_count"], 1)
 
-            # Conflicting format flags exit 2
+            # Conflicting format flags exit 2 (including explicit --output-format text)
             for bad_args in (
                 ["check", "--json", "--output-format", "github"],
+                ["check", "--json", "--output-format", "text"],
                 ["audit", "--json", "--sarif"],
                 ["audit", "--json", "--output-format", "github"],
+                ["audit", "--json", "--output-format", "text"],
                 ["audit", "--sarif", "--output-format", "github"],
             ):
                 p_conf = subprocess.run(
@@ -2042,6 +2044,30 @@ class TestBattenV6(unittest.TestCase):
                     cwd=td, capture_output=True, text=True,
                 )
                 self.assertEqual(p_conf.returncode, 2, (bad_args, p_conf.stdout, p_conf.stderr))
+
+            # Regression: locked skill under .agents/skills/ must report batten_lock_status='locked' (no lstrip('.') bug)
+            dot_repo = Path(td) / "dot-skills"
+            sdir = dot_repo / ".agents" / "skills" / "demo-dot"
+            sdir.mkdir(parents=True)
+            (sdir / "SKILL.md").write_text("---\nname: demo-dot\ndescription: Dot skill\n---\nBody\n", encoding="utf-8")
+            _, locked_n, lock_errs = skills.generate_skills_lock(dot_repo)
+            self.assertEqual(lock_errs, [])
+            self.assertEqual(locked_n, 1)
+            dot_rep = skills.build_skills_report(dot_repo)
+            self.assertEqual(dot_rep["skills"][0]["batten_lock_status"], "locked")
+
+            # Regression: broken symlink .batten/config.json and symlinked .batten dir must fail closed
+            (dot_repo / ".batten" / "config.json").symlink_to(dot_repo / "does-not-exist.json")
+            _, broken_sym_errs = config.load_batten_config(dot_repo)
+            self.assertTrue(len(broken_sym_errs) >= 1)
+            sym_repo = Path(td) / "sym-batten"
+            sym_repo.mkdir()
+            ext_dir = Path(td) / "ext-batten"
+            ext_dir.mkdir()
+            (ext_dir / "config.json").write_text('{"max_active_skills": 99}', encoding="utf-8")
+            (sym_repo / ".batten").symlink_to(ext_dir)
+            _, dir_sym_errs = config.load_batten_config(sym_repo)
+            self.assertTrue(any("symlinked config directory" in e for e in dir_sym_errs), dir_sym_errs)
 
 
 if __name__ == "__main__":

@@ -33,8 +33,11 @@ def load_batten_config(root: Path) -> tuple[dict[str, int], list[str]]:
         "max_active_skills": DEFAULT_MAX_ACTIVE_SKILLS,
         "max_skill_meta_chars": DEFAULT_MAX_SKILL_META_CHARS,
     }
-    cfg_path = root / ".batten" / "config.json"
-    if not cfg_path.exists():
+    batten_dir = root / ".batten"
+    cfg_path = batten_dir / "config.json"
+    if batten_dir.is_symlink():
+        return defaults, [".batten: symlinked config directory forbidden"]
+    if not cfg_path.exists() and not cfg_path.is_symlink():
         return defaults, []
     if cfg_path.is_symlink() or not cfg_path.is_file():
         return defaults, [f"{cfg_path.relative_to(root).as_posix()}: config must be a regular non-symlink file"]
@@ -1170,6 +1173,7 @@ def resolve_context_invariants(
     paths: list[str] | None = None,
     diff_ref: str | None = None,
     preloaded_invariants: dict[str, dict[str, Any]] | None = None,
+    preloaded_changeset: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Return (resolved_paths, matching_active_invariants) for progressive-disclosure agent orientation."""
     invariants = preloaded_invariants if preloaded_invariants is not None else load_invariants(root)[0]
@@ -1197,7 +1201,10 @@ def resolve_context_invariants(
         if not target_paths:
             return [], []
     else:
-        target_paths = _git_changed_paths(root, diff_ref)
+        if preloaded_changeset is not None:
+            target_paths = list(preloaded_changeset.get("all_changed", []))
+        else:
+            target_paths = _git_changed_paths(root, diff_ref)
         if not target_paths:
             # Explicit diff_ref with empty diff matches 0 invariants; absent scope returns all active invariants
             return [], ([] if diff_ref is not None else active)
@@ -1292,13 +1299,21 @@ def run_bound_invariant_verifiers_detailed(
     paths: list[str] | None = None,
     diff_ref: str | None = None,
     preloaded_invariants: dict[str, dict[str, Any]] | None = None,
+    preloaded_changeset: dict[str, Any] | None = None,
 ) -> tuple[list[str], int]:
     """Execute bound verify: targets serially with BATTEN_CHANGESET_FILE and normalized timeout/spawn errors."""
-    changeset, cs_err = resolve_git_changeset(root, diff_ref)
-    if cs_err:
-        return [cs_err], 0
+    if preloaded_changeset is not None:
+        changeset = preloaded_changeset
+    else:
+        changeset, cs_err = resolve_git_changeset(root, diff_ref)
+        if cs_err:
+            return [cs_err], 0
     _, matched = resolve_context_invariants(
-        root, paths=paths, diff_ref=diff_ref, preloaded_invariants=preloaded_invariants
+        root,
+        paths=paths,
+        diff_ref=diff_ref,
+        preloaded_invariants=preloaded_invariants,
+        preloaded_changeset=changeset,
     )
     errors: list[str] = []
     seen_targets: set[tuple[str, str]] = set()
@@ -2019,6 +2034,12 @@ def _git_tracked_file_set(root: Path) -> set[str] | None:
     return {chunk.decode("utf-8", errors="surrogateescape") for chunk in p.stdout.split(b"\x00") if chunk}
 
 
+def _strip_leading_dot_slash(p: str) -> str:
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
 def build_skills_report(root: Path) -> dict[str, Any]:
     """Read-only inventory of discovered skills using the exact discovery model of check/lock/pack."""
     config, cfg_errs = load_batten_config(root)
@@ -2035,7 +2056,7 @@ def build_skills_report(root: Path) -> dict[str, Any]:
                 for k, v in ext_raw.get("skills", {}).items():
                     ext_lock_names.add(str(k))
                     if isinstance(v, dict) and isinstance(v.get("skillPath"), str):
-                        ext_lock_paths.add(v["skillPath"].lstrip("./"))
+                        ext_lock_paths.add(_strip_leading_dot_slash(v["skillPath"]))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
 
@@ -2043,9 +2064,10 @@ def build_skills_report(root: Path) -> dict[str, Any]:
     if policy_kind == "batten" and isinstance(policy_data, dict):
         for entry in policy_data.get("skills", {}).values():
             if isinstance(entry, dict) and isinstance(entry.get("path"), str):
-                batten_locked_by_path[entry["path"].lstrip("./")] = entry
+                batten_locked_by_path[_strip_leading_dot_slash(entry["path"])] = entry
 
     items: list[dict[str, Any]] = []
+    seen_names: dict[str, str] = {}
     total_meta_chars = 0
     tracked_count = 0
     untracked_count = 0
@@ -2080,12 +2102,28 @@ def build_skills_report(root: Path) -> dict[str, Any]:
                     eco_keys = sorted(set(fm.keys()) & ECOSYSTEM_SKILL_KEYS)
                     if eco_keys:
                         item_warns.append(f"ecosystem frontmatter key(s): {eco_keys}")
-                    if not name or not SKILL_NAME_RE.match(name) or len(name) > 64:
+                    if not isinstance(name, str) or not name or not SKILL_NAME_RE.match(name) or len(name) > 64:
                         item_errs.append(f"invalid name {name!r}")
                     elif name != child.name:
                         item_errs.append(f"name {name!r} does not match dir {child.name!r}")
-                    if not desc or len(desc) > 1024:
+                    elif name in seen_names:
+                        item_errs.append(f"duplicate skill name '{name}' (already in {seen_names[name]})")
+                    else:
+                        seen_names[name] = rel
+                    if not isinstance(desc, str) or not desc or len(desc) > 1024:
                         item_errs.append("description missing or > 1024 chars")
+                    compat = fm.get("compatibility")
+                    if compat is not None and (not isinstance(compat, str) or len(compat) > 500):
+                        item_errs.append("compatibility must be a string <= 500 chars")
+                    meta = fm.get("metadata")
+                    if meta is not None and (
+                        not isinstance(meta, dict)
+                        or not all(isinstance(k, str) and isinstance(v, str) for k, v in meta.items())
+                    ):
+                        item_errs.append("metadata must be a string-to-string map")
+                    allowed_tools = fm.get("allowed-tools")
+                    if allowed_tools is not None and not isinstance(allowed_tools, str):
+                        item_errs.append("allowed-tools must be a space-delimited string")
 
         if git_tracked is True:
             tracked_count += 1
@@ -3228,6 +3266,7 @@ def run_check_suite(
     errors.extend(check_design_md(root))
 
     norm_diff, norm_err = normalize_diff_ref(diff_ref)
+    preloaded_changeset: dict[str, Any] | None = None
     if norm_err:
         errors.append(norm_err)
     elif norm_diff is not None:
@@ -3235,12 +3274,16 @@ def run_check_suite(
         if diff_err:
             errors.append(diff_err)
         else:
+            preloaded_changeset = changeset
             errors.extend(check_tests_not_weakened(root, changeset["merge_base_sha"], changeset["head_sha"]))
 
     verifiers_run = 0
     if verify_invariants and not errors:
         v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
-            root, diff_ref=norm_diff, preloaded_invariants=invariants
+            root,
+            diff_ref=norm_diff,
+            preloaded_invariants=invariants,
+            preloaded_changeset=preloaded_changeset,
         )
         errors.extend(v_errs)
 
@@ -5705,11 +5748,12 @@ def cmd_intent(args: argparse.Namespace) -> int:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    out_fmt = getattr(args, "output_format", "text")
+    raw_fmt = getattr(args, "output_format", None)
     as_json = getattr(args, "json", False)
-    if as_json and out_fmt != "text":
+    if as_json and raw_fmt is not None:
         print("✗ --json cannot be combined with --output-format", file=sys.stderr)
         return 2
+    out_fmt = raw_fmt or "text"
     root = Path(args.root).resolve()
     result = run_check_suite(root, diff_ref=args.diff, verify_invariants=args.verify_invariants)
     errors: list[str] = result["errors"]
@@ -5722,6 +5766,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             "note_count": len(notes),
             "errors": errors,
             "notes": notes,
+            "invariants_checked": result.get("invariants_checked", 0),
             "verifiers_run": result.get("verifiers_run", 0),
         }
         print(json.dumps(payload, indent=2))
@@ -5745,12 +5790,13 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
-    out_fmt = getattr(args, "output_format", "text")
+    raw_fmt = getattr(args, "output_format", None)
     as_json = getattr(args, "json", False)
-    selected = sum([bool(args.sarif), bool(as_json), out_fmt != "text"])
+    selected = sum([bool(args.sarif), bool(as_json), raw_fmt is not None])
     if selected > 1:
-        print("✗ --json, --sarif, and --output-format github are mutually exclusive", file=sys.stderr)
+        print("✗ --json, --sarif, and --output-format are mutually exclusive", file=sys.stderr)
         return 2
+    out_fmt = raw_fmt or "text"
     root = Path(args.root).resolve()
     detailed = audit_repo_detailed(root)
     errors = [f for f in detailed if f.get("severity", "error") == "error"]
@@ -6084,13 +6130,13 @@ def main() -> int:
     p_chk.add_argument("--diff", default=None, help="Git base ref for tests-not-weakened diff check")
     p_chk.add_argument("--verify-invariants", action="store_true", help="Execute bound verify: tests/commands for active invariants")
     p_chk.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-    p_chk.add_argument("--output-format", choices=["text", "github"], default="text", help="Output format (text or GitHub Actions annotations)")
+    p_chk.add_argument("--output-format", choices=["text", "github"], default=None, help="Output format (text or GitHub Actions annotations)")
     p_chk.set_defaults(func=cmd_check)
 
     p_aud = sub.add_parser("audit", help="Scan skills, hooks, and context/invariants for security risks (SARIF 2.1.0 & GitHub annotations)")
     p_aud.add_argument("--sarif", action="store_true", help="Emit SARIF 2.1.0 JSON for GitHub Code Scanning")
     p_aud.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-    p_aud.add_argument("--output-format", choices=["text", "github"], default="text", help="Output format (text or GitHub Actions annotations)")
+    p_aud.add_argument("--output-format", choices=["text", "github"], default=None, help="Output format (text or GitHub Actions annotations)")
     p_aud.set_defaults(func=cmd_audit)
 
     p_sk = sub.add_parser("skills", help="Inspect discovered skills, budgets, git tracking, and lock status")

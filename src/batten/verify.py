@@ -51,6 +51,7 @@ def run_check_suite(
     errors.extend(check_design_md(root))
 
     norm_diff, norm_err = normalize_diff_ref(diff_ref)
+    preloaded_changeset: dict[str, Any] | None = None
     if norm_err:
         errors.append(norm_err)
     elif norm_diff is not None:
@@ -58,12 +59,16 @@ def run_check_suite(
         if diff_err:
             errors.append(diff_err)
         else:
+            preloaded_changeset = changeset
             errors.extend(check_tests_not_weakened(root, changeset["merge_base_sha"], changeset["head_sha"]))
 
     verifiers_run = 0
     if verify_invariants and not errors:
         v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
-            root, diff_ref=norm_diff, preloaded_invariants=invariants
+            root,
+            diff_ref=norm_diff,
+            preloaded_invariants=invariants,
+            preloaded_changeset=preloaded_changeset,
         )
         errors.extend(v_errs)
 
