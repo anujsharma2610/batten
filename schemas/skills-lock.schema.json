@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DualSkillsLockfile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "skills"],
+  "properties": {
+    "version": { "const": 1 },
+    "skills": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "commit", "path", "sha256", "capabilities"],
+        "properties": {
+          "source": { "type": "string", "minLength": 1 },
+          "version": { "type": "string" },
+          "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+          "path": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "receipt_base_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "capabilities": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["shell", "network_hosts", "write_paths"],
+            "properties": {
+              "shell": { "type": "boolean" },
+              "network_hosts": { "type": "array", "items": { "type": "string" } },
+              "write_paths": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    }
+  }
+}

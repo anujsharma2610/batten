@@ -1,0 +1,365 @@
+"""Part 4: Strict 6-key SKILL.md validator, deterministic SHA-256, and closed-inventory skill policy."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+ALLOWED_SKILL_KEYS = {
+    "name",
+    "description",
+    "license",
+    "compatibility",
+    "metadata",
+    "allowed-tools",
+}
+SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+MAX_ACTIVE_SKILLS = 25
+MAX_SKILL_META_CHARS = 8_000
+
+
+def parse_skill_frontmatter(skill_md: Path) -> tuple[dict[str, Any] | None, list[str]]:
+    """Parse SKILL.md YAML frontmatter supporting folded/literal block scalars and duplicate-key rejection."""
+    text = skill_md.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None, [f"{skill_md}: '---' must appear on line 1 (Gemini CLI requirement)"]
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].rstrip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return None, [f"{skill_md}: unterminated YAML frontmatter"]
+
+    fm: dict[str, Any] = {}
+    errors: list[str] = []
+    block_key: str | None = None
+    block_mode: str | None = None  # "folded" | "literal" | "map"
+    block_lines: list[str] = []
+
+    def flush_block() -> None:
+        nonlocal block_key, block_mode, block_lines
+        if block_key is not None and block_mode in ("folded", "literal"):
+            sep = " " if block_mode == "folded" else "\n"
+            fm[block_key] = sep.join(ln.strip() if block_mode == "folded" else ln for ln in block_lines).strip()
+        block_key = None
+        block_mode = None
+        block_lines = []
+
+    for raw in lines[1:end_idx]:
+        if block_key is not None and (raw.startswith((" ", "\t")) or not raw.strip()):
+            if block_mode == "map":
+                if raw.strip() and not raw.lstrip().startswith("#") and ":" in raw:
+                    mk, mv = raw.strip().split(":", 1)
+                    fm.setdefault(block_key, {})[mk.strip()] = mv.strip().strip("\"'")
+            else:
+                block_lines.append(raw.lstrip() if block_mode == "folded" else raw.lstrip(" \t"))
+            continue
+
+        flush_block()
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if ":" not in raw:
+            errors.append(f"{skill_md}: malformed YAML line '{raw.strip()}'")
+            continue
+        k, v = raw.split(":", 1)
+        k = k.strip()
+        v = v.strip()
+        if k in fm:
+            errors.append(f"{skill_md}: duplicate top-level YAML key '{k}'")
+            continue
+        if v in (">", ">-", ">+"):
+            block_key, block_mode, block_lines = k, "folded", []
+            fm[k] = ""
+        elif v in ("|", "|-", "|+"):
+            block_key, block_mode, block_lines = k, "literal", []
+            fm[k] = ""
+        elif not v:
+            block_key, block_mode = k, "map"
+            fm[k] = {} if k == "metadata" else ""
+        else:
+            fm[k] = v.strip("\"'")
+
+    flush_block()
+    return fm, errors
+
+
+def compute_dir_sha256(directory: Path) -> tuple[str | None, list[str]]:
+    """Deterministic SHA-256 over LF-normalized text files, UTF-8 sorted paths, rejecting symlinks (including root)."""
+    if directory.is_symlink():
+        return None, [f"symlink directory forbidden in skill tree: {directory}"]
+    if not directory.is_dir():
+        return None, [f"skill path is not a directory: {directory}"]
+
+    errors: list[str] = []
+    entries: list[tuple[str, Path]] = []
+    for root_dir, dirnames, filenames in os.walk(directory, followlinks=False):
+        root_p = Path(root_dir)
+        for d in sorted(dirnames):
+            dp = root_p / d
+            if dp.is_symlink():
+                errors.append(f"symlink directory forbidden in skill tree: {dp}")
+        for fn in sorted(filenames):
+            fp = root_p / fn
+            if fp.is_symlink():
+                errors.append(f"symlink file forbidden in skill tree: {fp}")
+            else:
+                rel = fp.relative_to(directory).as_posix()
+                entries.append((rel, fp))
+    if errors:
+        return None, errors
+    entries.sort(key=lambda item: item[0].encode("utf-8"))
+    h = hashlib.sha256()
+    for rel, fp in entries:
+        raw = fp.read_bytes()
+        try:
+            normalized = raw.decode("utf-8").replace("\r\n", "\n").encode("utf-8")
+        except UnicodeDecodeError:
+            normalized = raw
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(len(normalized)).encode("ascii"))
+        h.update(b"\x00")
+        h.update(normalized)
+    return h.hexdigest(), []
+
+
+def has_symlink_ancestor(path: Path, root: Path) -> bool:
+    """Return True if path or any ancestor between root and path is a symlink."""
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return path.is_symlink()
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def discover_skill_dirs(root: Path) -> list[Path]:
+    dirs: list[Path] = []
+    for base in (root / "skills", root / ".agents" / "skills", root / "src" / "skills"):
+        if base.is_symlink():
+            dirs.append(base)
+            continue
+        if base.exists():
+            for child in sorted(base.iterdir()):
+                if child.is_dir() or child.is_symlink():
+                    dirs.append(child)
+    return dirs
+
+
+def check_skills(root: Path) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    discovered: list[tuple[Path, dict[str, Any]]] = []
+    seen_names: dict[str, Path] = {}
+
+    for child in discover_skill_dirs(root):
+        if has_symlink_ancestor(child, root):
+            errors.append(f"directory symlink or symlinked ancestor forbidden (skipped by Antigravity & hash risk): {child}")
+            continue
+        sfile = child / "SKILL.md"
+        if not sfile.exists():
+            errors.append(f"missing SKILL.md inside {child}")
+            continue
+        fm, fm_errs = parse_skill_frontmatter(sfile)
+        errors.extend(fm_errs)
+        if fm is None:
+            continue
+        unknown = set(fm.keys()) - ALLOWED_SKILL_KEYS
+        if unknown:
+            errors.append(
+                f"{sfile}: unknown top-level frontmatter key(s) {sorted(unknown)} "
+                f"(strict 6-key agentskills.io floor violated)"
+            )
+        name = fm.get("name", "")
+        desc = fm.get("description", "")
+        if not isinstance(name, str) or not name or not SKILL_NAME_RE.match(name) or len(name) > 64:
+            errors.append(f"{sfile}: invalid 'name' ({name!r}); must match ^[a-z0-9]+(-[a-z0-9]+)*$ (1-64 chars)")
+        elif name != child.name:
+            errors.append(f"{sfile}: 'name' ({name}) must match directory name ({child.name})")
+        else:
+            if name in seen_names:
+                errors.append(f"duplicate skill name '{name}' found in {seen_names[name]} and {child}")
+            else:
+                seen_names[name] = child
+
+        if not isinstance(desc, str) or not desc or len(desc) > 1024:
+            errors.append(f"{sfile}: 'description' required and must be <= 1024 chars")
+
+        compat = fm.get("compatibility")
+        if compat is not None and (not isinstance(compat, str) or len(compat) > 500):
+            errors.append(f"{sfile}: 'compatibility' must be a string <= 500 chars")
+
+        meta = fm.get("metadata")
+        if meta is not None:
+            if not isinstance(meta, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in meta.items()):
+                errors.append(f"{sfile}: 'metadata' must be a string-to-string map")
+
+        allowed_tools = fm.get("allowed-tools")
+        if allowed_tools is not None and not isinstance(allowed_tools, str):
+            errors.append(f"{sfile}: 'allowed-tools' must be a space-delimited string")
+
+        discovered.append((sfile, fm))
+
+    if len(discovered) > MAX_ACTIVE_SKILLS:
+        errors.append(f"active skill count {len(discovered)} exceeds hard budget of {MAX_ACTIVE_SKILLS}")
+
+    total_meta_chars = sum(len(str(fm.get("name", ""))) + len(str(fm.get("description", ""))) for _, fm in discovered)
+    if total_meta_chars > MAX_SKILL_META_CHARS:
+        errors.append(
+            f"aggregate skill metadata {total_meta_chars} chars exceeds 8,000-char Level 1 truncation budget"
+        )
+    return errors, warnings
+
+
+def _resolve_policy_path(root: Path) -> Path:
+    preferred = root / ".batten" / "skill-policy.json"
+    if preferred.exists():
+        return preferred
+    return root / "skills-lock.json"
+
+
+# @batten skills.closed-inventory
+def check_skills_lock(root: Path) -> list[str]:
+    """Closed-inventory skill policy check: every discovered skill MUST have a valid, contained, hash-verified entry."""
+    discovered_dirs = [d for d in discover_skill_dirs(root) if not d.is_symlink() and (d / "SKILL.md").exists()]
+    lock_path = _resolve_policy_path(root)
+    if not lock_path.exists():
+        if discovered_dirs:
+            return [
+                f"closed-inventory violation: {len(discovered_dirs)} skill(s) installed but neither .batten/skill-policy.json nor skills-lock.json exists (run `batten lock`)."
+            ]
+        return []
+
+    errors: list[str] = []
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return [f"{lock_path.name}: invalid JSON ({exc})"]
+
+    if data.get("version") != 1 or not isinstance(data.get("skills"), dict):
+        return [f"{lock_path.name}: must have version=1 and object 'skills'"]
+
+    root_resolved = root.resolve()
+    locked_paths: set[str] = set()
+
+    for name, entry in data["skills"].items():
+        commit = entry.get("commit", "")
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            errors.append(f"{lock_path.name}[{name}]: commit must be a 40-hex Git SHA")
+        caps = entry.get("capabilities")
+        if (
+            not isinstance(caps, dict)
+            or not isinstance(caps.get("shell"), bool)
+            or not isinstance(caps.get("network_hosts"), list)
+            or not all(isinstance(x, str) for x in caps.get("network_hosts", []))
+            or not isinstance(caps.get("write_paths"), list)
+            or not all(isinstance(x, str) for x in caps.get("write_paths", []))
+        ):
+            errors.append(
+                f"{lock_path.name}[{name}]: capabilities must declare boolean 'shell' and string lists 'network_hosts'/'write_paths'"
+            )
+
+        rel_path = entry.get("path", "")
+        if not rel_path or Path(rel_path).is_absolute():
+            errors.append(f"{lock_path.name}[{name}]: path must be a non-empty relative path")
+            continue
+        target = root / rel_path
+        cur = root
+        has_symlink_ancestor = False
+        for part in Path(rel_path).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                has_symlink_ancestor = True
+                break
+        if has_symlink_ancestor:
+            errors.append(f"{lock_path.name}[{name}]: symlinked path/ancestor forbidden ({rel_path})")
+            continue
+        try:
+            target_resolved = target.resolve()
+            if not target_resolved.is_relative_to(root_resolved):
+                errors.append(f"{lock_path.name}[{name}]: path escapes repository root ({rel_path})")
+                continue
+        except OSError as exc:
+            errors.append(f"{lock_path.name}[{name}]: unreadable path ({exc})")
+            continue
+
+        if target.is_symlink() or not target.is_dir():
+            errors.append(f"{lock_path.name}[{name}]: path must be a non-symlink directory ({rel_path})")
+            continue
+
+        locked_paths.add(target.relative_to(root).as_posix())
+        actual_hash, hash_errs = compute_dir_sha256(target)
+        errors.extend(hash_errs)
+        if actual_hash and actual_hash != entry.get("sha256"):
+            errors.append(
+                f"{lock_path.name}[{name}]: sha256 mismatch (expected {entry.get('sha256')}, got {actual_hash})"
+            )
+
+    # Closed inventory: every discovered skill MUST be covered by the policy
+    for sdir in discovered_dirs:
+        rel = sdir.relative_to(root).as_posix()
+        if rel not in locked_paths:
+            errors.append(f"unapproved skill '{rel}' is not listed in {lock_path.name}")
+
+    return errors
+
+
+def generate_skills_lock(root: Path, source_label: str = "local", out_path: Path | None = None) -> tuple[Path, int, list[str]]:
+    """Generate/update closed-inventory skill policy for all discovered skills in root."""
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True
+    ).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        sha = "0" * 40
+
+    skills_map: dict[str, Any] = {}
+    errors: list[str] = []
+    for child in discover_skill_dirs(root):
+        if has_symlink_ancestor(child, root):
+            errors.append(f"refusing to lock symlinked skill dir or symlinked ancestor: {child}")
+            continue
+        sfile = child / "SKILL.md"
+        if not sfile.exists():
+            continue
+        fm, fm_errs = parse_skill_frontmatter(sfile)
+        if fm_errs or fm is None:
+            errors.extend(fm_errs)
+            continue
+        if child.name in skills_map:
+            errors.append(f"duplicate skill name '{child.name}' cannot be uniquely locked")
+            continue
+        digest, hash_errs = compute_dir_sha256(child)
+        if hash_errs or not digest:
+            errors.extend(hash_errs)
+            continue
+        allowed = str(fm.get("allowed-tools", ""))
+        uses_shell = "Bash" in allowed or (child / "scripts").exists()
+        rel = child.relative_to(root).as_posix()
+        skills_map[child.name] = {
+            "source": source_label,
+            "version": str(fm.get("metadata", {}).get("version", "0.1.0")) if isinstance(fm.get("metadata"), dict) else "0.1.0",
+            "commit": sha,
+            "path": rel,
+            "sha256": digest,
+            "receipt_base_sha256": digest,
+            "capabilities": {
+                "shell": uses_shell,
+                "network_hosts": [],
+                "write_paths": [],
+            },
+        }
+    lock_path = out_path or (root / ".batten" / "skill-policy.json")
+    if not errors:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.write_text(json.dumps({"version": 1, "skills": skills_map}, indent=2) + "\n", encoding="utf-8")
+    return lock_path, len(skills_map), errors

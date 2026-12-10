@@ -1,0 +1,46 @@
+name: Weekly Doc-Gardening & Rule Pruning
+
+on:
+  schedule:
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  doc-garden:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run deterministic harness check
+        run: |
+          python3 ./bin/harness check > /tmp/harness-check.txt 2>&1 || true
+          cat /tmp/harness-check.txt
+
+      - name: Audit drift and propose pruning (human-reviewed PR only)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+            echo "No ANTHROPIC_API_KEY configured; skipping LLM gardening pass."
+            exit 0
+          fi
+          DIFF=$(git diff --stat HEAD~30..HEAD || true)
+          claude -p "Inspect /tmp/harness-check.txt and recent changes: $DIFF.
+          1. Fix dead file or command paths in AGENTS.src.md and re-run ./bin/harness compile.
+          2. Flag duplicate rules or rules whose target code was removed.
+          3. Never delete security rules; propose deletions strictly for human review.
+          4. Keep compiled AGENTS.md under 120 lines." \
+            --allowedTools "Read,Edit,Grep,Glob,Bash(python3 ./bin/harness:*)"
+
+      - name: Open human-reviewed gardening PR
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: chore/doc-garden
+          title: "chore(harness): weekly doc-gardening and rule pruning"
+          body: "Automated drift fix-up and rule pruning proposal. Review every proposed deletion before merging."

@@ -1,0 +1,17 @@
+{
+  "_generated_by": "batten",
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      {
+        "command": "python3 ./bin/batten hook --adapter cursor pre_shell -- builtin:shell-guard",
+        "failClosed": true
+      }
+    ],
+    "stop": [
+      {
+        "command": "python3 ./bin/batten hook --adapter cursor pre_stop -- python3 ./bin/batten check"
+      }
+    ]
+  }
+}

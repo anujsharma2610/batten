@@ -1,0 +1,617 @@
+"""Unified CLI entrypoint for Batten v0.9."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from . import __version__
+from .audit import audit_repo_detailed, format_audit_sarif
+from .bundle import build_single_file_bundle
+from .context import check_context, compile_agents_md
+from .evidence import collect_evidence, render_evidence_markdown, sign_evidence, verify_evidence
+from .hooks import compile_hooks, dispatch_hook
+from .intent import (
+    check_invariants,
+    create_invariant,
+    format_context_markdown,
+    load_invariants,
+    resolve_context_invariants,
+    run_bound_invariant_verifiers,
+    supersede_invariant,
+    validate_diff_ref,
+)
+from .llp_design import check_design_md, check_llp_v2
+from .pack import compile_skill_pack
+from .readiness import format_status_terminal, inspect_repo_status
+from .shed import analyze_shedding
+from .skills import check_skills, check_skills_lock, generate_skills_lock
+from .verify import check_tests_not_weakened, evaluate_verdict_gate, init_handoff, run_silent, validate_handoff
+from .worktree import acquire_lease, list_leases, release_lease
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    agents_src = root / "AGENTS.src.md"
+    agents_md = root / "AGENTS.md"
+    created: list[str] = []
+
+    if not agents_src.exists():
+        if agents_md.exists():
+            agents_src.write_text(agents_md.read_text(encoding="utf-8"), encoding="utf-8")
+            created.append("AGENTS.src.md (migrated from existing AGENTS.md)")
+        else:
+            agents_src.write_text(
+                "# Engineering Context\n\n## Commands\n- Build / test: `<add command>`\n\n## Rules\n"
+                "<!--\nrule_id: r-001 | added: 2026-12-10 | model: default | review_on: model_upgrade\n"
+                "failure: \"replace with first observed failure\" (recurred: 1)\n-->\n"
+                "- Edit `AGENTS.src.md` and run `batten compile` rather than editing `AGENTS.md` directly.\n",
+                encoding="utf-8",
+            )
+            created.append("AGENTS.src.md")
+
+    claude_md = root / "CLAUDE.md"
+    if not claude_md.exists():
+        claude_md.write_text("@AGENTS.md\n", encoding="utf-8")
+        created.append("CLAUDE.md")
+
+    gemini_settings = root / ".gemini" / "settings.json"
+    if not gemini_settings.exists():
+        gemini_settings.parent.mkdir(parents=True, exist_ok=True)
+        gemini_settings.write_text(
+            json.dumps({"context": {"fileName": ["AGENTS.md", "GEMINI.md"]}}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        created.append(".gemini/settings.json")
+
+    receipt_path = root / ".batten" / "receipt.json"
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    receipt = {"batten_version": __version__, "adopted_files": created}
+    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    created.append(".batten/receipt.json")
+
+    ok, msg = compile_agents_md(root)
+    if ok:
+        print(f"✓ {msg}")
+    for c in created:
+        print(f"✓ initialized {c}")
+    return 0
+
+
+def cmd_compile(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    out_dir = Path(args.hooks_out).resolve() if args.hooks_out else root
+    ok, msg = compile_agents_md(root)
+    if ok:
+        print(f"✓ {msg}")
+    try:
+        for w in compile_hooks(root, out_dir):
+            print(f"✓ compiled hooks.yaml -> {w}")
+    except ValueError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    cmd = args.command
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    stdin_text = "" if sys.stdin.isatty() else sys.stdin.read()
+    rc, out, err = dispatch_hook(args.adapter, args.phase, cmd, stdin_text, cwd=root)
+    if out:
+        print(out)
+    if err:
+        print(err, file=sys.stderr)
+    return rc
+
+
+def cmd_context(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    paths, matched = resolve_context_invariants(root, paths=args.paths or None, diff_ref=args.diff)
+    if args.prime:
+        status = inspect_repo_status(root)
+        cont_path = root / ".agent" / "CONTINUITY.md"
+        continuity = cont_path.read_text(encoding="utf-8").strip() if cont_path.exists() else ""
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "mode": "prime",
+                        "paths": paths,
+                        "invariants": matched,
+                        "status": status,
+                        "continuity": continuity,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        parts = [format_context_markdown(paths, matched)]
+        if continuity:
+            parts.extend(["", "## Continuity", continuity])
+        print("\n".join(parts))
+        return 0
+    if args.json:
+        print(json.dumps({"paths": paths, "invariants": matched}, indent=2))
+    else:
+        print(format_context_markdown(paths, matched))
+    return 0
+
+
+def cmd_intent(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    if args.intent_cmd == "list":
+        invariants, errs = load_invariants(root)
+        if args.json:
+            print(json.dumps({"invariants": list(invariants.values()), "errors": errs}, indent=2))
+            return 1 if errs else 0
+        if not invariants:
+            print("No invariants found under batten/invariants/.")
+        else:
+            for inv in invariants.values():
+                sup = f" -> {inv['superseded_by']}" if inv.get("superseded_by") else ""
+                print(f"• {inv['id']} [{inv['status']}{sup}] ({inv['file']}) — {inv['summary']}")
+        for e in errs:
+            print(f"✗ {e}", file=sys.stderr)
+        return 1 if errs else 0
+
+    if args.intent_cmd == "new":
+        try:
+            created = create_invariant(
+                root,
+                inv_id=args.id,
+                applies_to=args.applies or [],
+                verify=args.verify or [],
+                summary=args.summary or "",
+                status=args.status,
+            )
+        except (ValueError, FileExistsError) as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 1
+        print(f"✓ created invariant -> {created.relative_to(root).as_posix()}")
+        return 0
+
+    if args.intent_cmd == "supersede":
+        try:
+            updated = supersede_invariant(root, args.old_id, args.by)
+        except (ValueError, FileNotFoundError) as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 1
+        print(f"✓ marked {args.old_id} superseded_by {args.by} ({updated.relative_to(root).as_posix()})")
+        return 0
+
+    return 1
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    errors: list[str] = []
+    notes: list[str] = []
+
+    ctx_errs, ctx_notes = check_context(root)
+    errors.extend(ctx_errs)
+    notes.extend(ctx_notes)
+
+    skill_errs, skill_notes = check_skills(root)
+    errors.extend(skill_errs)
+    notes.extend(skill_notes)
+
+    errors.extend(check_skills_lock(root))
+    errors.extend(check_invariants(root))
+    errors.extend(check_llp_v2(root))
+    errors.extend(check_design_md(root))
+
+    if args.diff:
+        diff_err = validate_diff_ref(root, args.diff)
+        if diff_err:
+            errors.append(diff_err)
+        else:
+            errors.extend(check_tests_not_weakened(root, args.diff))
+
+    if args.verify_invariants and not errors:
+        errors.extend(run_bound_invariant_verifiers(root, diff_ref=args.diff))
+
+    out_fmt = getattr(args, "output_format", "text")
+    if out_fmt == "github":
+        for e in errors:
+            print(f"::error::{e}")
+        return 1 if errors else 0
+
+    for n in notes:
+        print(f"ℹ {n}")
+    if errors:
+        for e in errors:
+            print(f"✗ {e}", file=sys.stderr)
+        return 1
+    print("✓ batten check passed")
+    return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    detailed = audit_repo_detailed(root)
+    errors = [f for f in detailed if f.get("severity", "error") == "error"]
+    warnings = [f for f in detailed if f.get("severity") == "warning"]
+    if args.sarif:
+        print(format_audit_sarif(detailed, version=__version__))
+        return 1 if errors else 0
+    out_fmt = getattr(args, "output_format", "text")
+    if out_fmt == "github":
+        for w in warnings:
+            print(f"::warning file={w.get('file', '')},line={w.get('line', 1)}::{w.get('rule_id', 'BATTEN')}: {w['message']}")
+        for f in errors:
+            print(f"::error file={f.get('file', '')},line={f.get('line', 1)}::{f.get('rule_id', 'BATTEN')}: {f['message']}")
+        return 1 if errors else 0
+    for w in warnings:
+        print(f"⚠ {w['message']}", file=sys.stderr)
+    if errors:
+        for f in errors:
+            print(f"✗ {f['message']}", file=sys.stderr)
+        return 1
+    print("✓ batten security audit passed")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    status = inspect_repo_status(root)
+    if args.json:
+        print(json.dumps(status, indent=2))
+    else:
+        print(format_status_terminal(status))
+    return 0
+
+
+def cmd_evidence(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    if args.ev_cmd == "collect":
+        cmds: list[tuple[str, str]] = []
+        for item in args.cmd_spec or []:
+            if "=" not in item:
+                print(f"✗ invalid --cmd format '{item}' (expected name=command)", file=sys.stderr)
+                return 2
+            k, v = item.split("=", 1)
+            cmds.append((k.strip(), v.strip()))
+        out_path = Path(args.out).resolve() if args.out else None
+        signing_key: str | None = None
+        if args.signing_key_env:
+            signing_key = os.environ.get(args.signing_key_env, "")
+            if not signing_key:
+                print(f"✗ signing key env var '{args.signing_key_env}' is unset or empty", file=sys.stderr)
+                return 1
+        try:
+            target, bundle = collect_evidence(
+                root,
+                intent_ref=args.intent,
+                base_ref=args.base,
+                producer=args.producer,
+                verifier=args.verifier,
+                commands=cmds,
+                unverified_gaps=args.gap or [],
+                out_path=out_path,
+                allow_dirty=args.allow_dirty,
+                signing_key=signing_key,
+                signing_key_env=args.signing_key_env,
+            )
+        except ValueError as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 1
+        print(f"✓ wrote evidence bundle -> {target} (verdict={bundle['verdict']}, risk_tier={bundle['risk_tier']})")
+        return 0 if bundle["verdict"] == "pass" else 1
+
+    if args.ev_cmd == "sign":
+        env_name = args.signing_key_env or "BATTEN_EVIDENCE_KEY"
+        sign_key = os.environ.get(env_name, "")
+        if not sign_key:
+            print(f"✗ signing key env var '{env_name}' is unset or empty", file=sys.stderr)
+            return 1
+        errs = sign_evidence(
+            root,
+            Path(args.bundle).resolve(),
+            signing_key=sign_key,
+            expected_base=args.base,
+            check_diff=not args.skip_diff,
+        )
+        if errs:
+            for e in errs:
+                print(f"✗ {e}", file=sys.stderr)
+            return 1
+        print(f"✓ signed evidence bundle -> {args.bundle}")
+        return 0
+
+    if args.ev_cmd == "verify":
+        verify_key: str | None = None
+        if args.signing_key_env or args.require_signature:
+            env_name = args.signing_key_env or "BATTEN_EVIDENCE_KEY"
+            verify_key = os.environ.get(env_name, "")
+        errs = verify_evidence(
+            root,
+            Path(args.bundle).resolve(),
+            check_diff=not args.skip_diff,
+            expected_verifier=args.expected_verifier,
+            required_checks=args.require_check or [],
+            expected_base=args.base,
+            signing_key=verify_key,
+            require_signature=args.require_signature,
+        )
+        if errs:
+            for e in errs:
+                print(f"✗ {e}", file=sys.stderr)
+            return 1
+        print("✓ evidence bundle verified")
+        return 0
+
+    bundle_path = Path(args.bundle).resolve()
+    if not bundle_path.exists():
+        print(f"✗ evidence bundle not found: {bundle_path}", file=sys.stderr)
+        return 1
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    print(render_evidence_markdown(bundle))
+    return 0
+
+
+def cmd_lock(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    out_path = Path(args.out).resolve() if args.out else None
+    lock_path, count, errs = generate_skills_lock(root, source_label=args.source, out_path=out_path)
+    for e in errs:
+        print(f"✗ {e}", file=sys.stderr)
+    if errs:
+        return 1
+    print(f"✓ wrote {lock_path.relative_to(root)} ({count} skills locked)")
+    return 0
+
+
+def cmd_pack(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    out_dir = Path(args.out).resolve() if args.out else root / "dist"
+    try:
+        written = compile_skill_pack(root, out_dir)
+    except ValueError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+    for w in written:
+        print(f"✓ packed -> {out_dir.name}/{w}")
+    return 0
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    out_path = Path(args.out).resolve() if args.out else root / "dist" / "batten"
+    built = build_single_file_bundle(root, out_path)
+    print(f"✓ bundled standalone CLI -> {built} ({built.stat().st_size} bytes)")
+    return 0
+
+
+def cmd_shed(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    report = analyze_shedding(root)
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print(
+        f"Rules audited: {report['total_rules']} | Model-upgrade candidates: {len(report['candidates'])} | Dead paths: {len(report['dead_paths'])}"
+    )
+    for c in report["candidates"]:
+        print(f"  • {c['rule_id']} (added {c['added']}, model={c['model']}): {c['failure']}")
+    for dp in report["dead_paths"]:
+        print(f"  ✗ dead path referenced in AGENTS.src.md: {dp}", file=sys.stderr)
+    return 1 if report["dead_paths"] else 0
+
+
+def cmd_lease(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    if args.lease_cmd == "acquire":
+        ok, msg = acquire_lease(root, args.resource, args.owner, ttl_seconds=args.ttl)
+        print(("✓ " if ok else "✗ ") + msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+    if args.lease_cmd == "release":
+        ok, msg = release_lease(root, args.resource, owner=args.owner)
+        print(("✓ " if ok else "✗ ") + msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+    active = list_leases(root)
+    if not active:
+        print("No active hardware/resource leases.")
+    else:
+        for item in active:
+            print(f"• {item['resource']} -> owner={item['owner']} (expires_at={item['expires_at']})")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    cmd = args.command
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("✗ no command provided after stage name", file=sys.stderr)
+        return 2
+    return run_silent(args.stage, cmd, cwd=root, timeout_sec=args.timeout)
+
+
+def cmd_eval_gate(args: argparse.Namespace) -> int:
+    prev = Path(args.prev) if args.prev else None
+    action, errs = evaluate_verdict_gate(Path(args.report), max_iterations=args.max_iter, prev_report_path=prev)
+    for e in errs:
+        print(f"ℹ {e}", file=sys.stderr)
+    print(action)
+    return 0 if action == "MERGE_READY" else (2 if action == "RETURN_TO_GENERATOR" else 1)
+
+
+def cmd_handoff(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    target = Path(args.path) if getattr(args, "path", None) else root / ".agent" / "handoff.json"
+    if args.handoff_cmd == "init":
+        p = init_handoff(root, args.id, args.goal, args.verify, spec_ref=args.spec, smoke_cmd=args.smoke, path=target)
+        print(f"✓ wrote {p}")
+        return 0
+    ok, msg = validate_handoff(target)
+    if ok:
+        print(f"✓ {msg}")
+        return 0
+    print(f"✗ {msg}", file=sys.stderr)
+    return 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="batten", description=f"Batten v{__version__} zero-dependency CLI")
+    parser.add_argument("--root", default=".", help="Repository root directory")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize AGENTS.src.md, CLAUDE.md, and .gemini/settings.json")
+    p_init.set_defaults(func=cmd_init)
+
+    p_comp = sub.add_parser("compile", help="Compile AGENTS.src.md and hooks.yaml (Claude, Codex, Gemini, Cursor, Lefthook)")
+    p_comp.add_argument("--hooks-out", default=None)
+    p_comp.set_defaults(func=cmd_compile)
+
+    p_hk = sub.add_parser("hook", help="Fail-closed stdlib Python hook dispatcher (no Bash/jq required)")
+    p_hk.add_argument("phase", choices=["pre_shell", "post_edit", "pre_stop", "git_pre_commit"])
+    p_hk.add_argument("--adapter", choices=["claude", "codex", "cursor", "gemini"], required=True)
+    p_hk.add_argument("command", nargs="*")
+    p_hk.set_defaults(func=cmd_hook)
+
+    p_ctx = sub.add_parser("context", help="Return glob-scoped active invariants or --prime session snapshot")
+    p_ctx.add_argument("paths", nargs="*", help="Target file paths (defaults to git diff when omitted)")
+    p_ctx.add_argument("--diff", default=None, help="Git base ref for changed-file scope")
+    p_ctx.add_argument("--prime", action="store_true", help="Emit compaction-resilient session-start snapshot (invariants + continuity)")
+    p_ctx.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_ctx.set_defaults(func=cmd_context)
+
+    p_int = sub.add_parser("intent", help="Manage Executable Intent invariants under batten/invariants/ (list, new, supersede)")
+    int_sub = p_int.add_subparsers(dest="intent_cmd", required=True)
+    p_il = int_sub.add_parser("list", help="List all invariants and their lifecycle status")
+    p_il.add_argument("--json", action="store_true")
+    p_il.set_defaults(func=cmd_intent)
+
+    p_in = int_sub.add_parser("new", help="Scaffold a new semantic domain.slug invariant")
+    p_in.add_argument("id", help="Semantic invariant ID (e.g., auth.rotate-token)")
+    p_in.add_argument("--applies", action="append", required=True, help="POSIX glob pattern (repeatable)")
+    p_in.add_argument("--verify", action="append", help="Executable verify target (repeatable)")
+    p_in.add_argument("--summary", default="", help="One-line contract statement")
+    p_in.add_argument("--status", choices=["draft", "active"], default="draft")
+    p_in.set_defaults(func=cmd_intent)
+
+    p_is = int_sub.add_parser("supersede", help="Mark an invariant as superseded by a replacement ID")
+    p_is.add_argument("old_id", help="Existing invariant ID to supersede")
+    p_is.add_argument("--by", required=True, help="Replacement invariant ID")
+    p_is.set_defaults(func=cmd_intent)
+
+    p_chk = sub.add_parser("check", help="Run all deterministic Batten checks (invariants, closed skill inventory, AGENTS.md, LLP, DESIGN.md)")
+    p_chk.add_argument("--diff", default=None, help="Git base ref for tests-not-weakened diff check")
+    p_chk.add_argument("--verify-invariants", action="store_true", help="Execute bound verify: tests/commands for active invariants")
+    p_chk.add_argument("--output-format", choices=["text", "github"], default="text", help="Output format (text or GitHub Actions annotations)")
+    p_chk.set_defaults(func=cmd_check)
+
+    p_aud = sub.add_parser("audit", help="Scan skills, hooks, and context/invariants for security risks (SARIF 2.1.0 & GitHub annotations)")
+    p_aud.add_argument("--sarif", action="store_true", help="Emit SARIF 2.1.0 JSON for GitHub Code Scanning")
+    p_aud.add_argument("--output-format", choices=["text", "github"], default="text", help="Output format (text or GitHub Actions annotations)")
+    p_aud.set_defaults(func=cmd_audit)
+
+    p_st = sub.add_parser("status", aliases=["score"], help="Descriptive inventory of repository governance artifacts")
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(func=cmd_status)
+
+    p_ev = sub.add_parser("evidence", help="Fail-closed Proof-Carrying PR evidence bundles (collect, verify, render)")
+    ev_sub = p_ev.add_subparsers(dest="ev_cmd", required=True)
+    p_ec = ev_sub.add_parser("collect")
+    p_ec.add_argument("--base", default=None)
+    p_ec.add_argument("--intent", default="")
+    p_ec.add_argument("--producer", default="coding-agent")
+    p_ec.add_argument("--verifier", default="ci-runner")
+    p_ec.add_argument("--cmd", dest="cmd_spec", action="append", help="Check in name=command format (repeatable)")
+    p_ec.add_argument("--gap", action="append", help="Explicit unverified gap (repeatable)")
+    p_ec.add_argument("--out", default=None)
+    p_ec.add_argument("--allow-dirty", action="store_true", help="Allow collecting local non-mergeable report on dirty tree")
+    p_ec.add_argument("--signing-key-env", default=None, help="Env var containing HMAC-SHA256 key to sign evidence bundle")
+    p_ec.set_defaults(func=cmd_evidence)
+
+    p_es = ev_sub.add_parser("sign", help="Sign a verified evidence bundle in an isolated trusted process")
+    p_es.add_argument("bundle")
+    p_es.add_argument("--base", default=None, help="Expected Git base ref")
+    p_es.add_argument("--skip-diff", action="store_true")
+    p_es.add_argument("--signing-key-env", default="BATTEN_EVIDENCE_KEY", help="Env var containing HMAC-SHA256 signing key")
+    p_es.set_defaults(func=cmd_evidence)
+
+    p_ever = ev_sub.add_parser("verify")
+    p_ever.add_argument("bundle")
+    p_ever.add_argument("--base", default=None, help="Expected Git base ref (trusted CI override)")
+    p_ever.add_argument("--skip-diff", action="store_true")
+    p_ever.add_argument("--expected-verifier", default=None)
+    p_ever.add_argument("--require-check", action="append", help="Required check name or name=command (repeatable)")
+    p_ever.add_argument("--signing-key-env", default=None, help="Env var containing HMAC-SHA256 key for provenance verification")
+    p_ever.add_argument("--require-signature", action="store_true", help="Fail closed unless bundle carries a valid HMAC-SHA256 signature")
+    p_ever.set_defaults(func=cmd_evidence)
+
+    p_er = ev_sub.add_parser("render")
+    p_er.add_argument("bundle")
+    p_er.set_defaults(func=cmd_evidence)
+
+    p_lck = sub.add_parser("lock", help="Generate closed-inventory .batten/skill-policy.json (SHA-256 + capability surface)")
+    p_lck.add_argument("--source", default="local")
+    p_lck.add_argument("--out", default=None)
+    p_lck.set_defaults(func=cmd_lock)
+
+    p_pck = sub.add_parser("pack", help="Stage real skill payloads + compile Claude, Cursor, Gemini, agent-plugins, .well-known")
+    p_pck.add_argument("--out", default=None)
+    p_pck.set_defaults(func=cmd_pack)
+
+    p_bnd = sub.add_parser("bundle", help="Build standalone single-file executable dist/batten")
+    p_bnd.add_argument("--out", default=None)
+    p_bnd.set_defaults(func=cmd_bundle)
+
+    p_shd = sub.add_parser("shed", help="Audit AGENTS.src.md for model-upgrade rule pruning and dead paths")
+    p_shd.add_argument("--json", action="store_true")
+    p_shd.set_defaults(func=cmd_shed)
+
+    p_ls = sub.add_parser("lease", help="Manage atomic local resource leases across Git worktrees")
+    ls_sub = p_ls.add_subparsers(dest="lease_cmd", required=True)
+    p_la = ls_sub.add_parser("acquire")
+    p_la.add_argument("resource")
+    p_la.add_argument("--owner", required=True)
+    p_la.add_argument("--ttl", type=int, default=3600)
+    p_la.set_defaults(func=cmd_lease)
+    p_lr = ls_sub.add_parser("release")
+    p_lr.add_argument("resource")
+    p_lr.add_argument("--owner", default=None)
+    p_lr.set_defaults(func=cmd_lease)
+    p_ll = ls_sub.add_parser("list")
+    p_ll.set_defaults(func=cmd_lease)
+
+    p_run = sub.add_parser("run", help="Success-is-silent agent command wrapper")
+    p_run.add_argument("stage", help="Short stage label (e.g., typecheck, unit)")
+    p_run.add_argument("--timeout", type=int, default=300)
+    p_run.add_argument("command", nargs=argparse.REMAINDER)
+    p_run.set_defaults(func=cmd_run)
+
+    p_eg = sub.add_parser("eval-gate", help="Validate eval-report.json and enforce circuit breakers")
+    p_eg.add_argument("report", help="Path to eval-report.json")
+    p_eg.add_argument("--prev", default=None, help="Previous round eval-report.json for oscillation check")
+    p_eg.add_argument("--max-iter", type=int, default=5)
+    p_eg.set_defaults(func=cmd_eval_gate)
+
+    p_ho = sub.add_parser("handoff", help="Create or validate .agent/handoff.json")
+    ho_sub = p_ho.add_subparsers(dest="handoff_cmd", required=True)
+    p_hi = ho_sub.add_parser("init")
+    p_hi.add_argument("--id", required=True)
+    p_hi.add_argument("--goal", required=True)
+    p_hi.add_argument("--verify", required=True)
+    p_hi.add_argument("--spec", default="")
+    p_hi.add_argument("--smoke", default="")
+    p_hi.add_argument("--path", default=None)
+    p_hi.set_defaults(func=cmd_handoff)
+
+    p_hv = ho_sub.add_parser("validate")
+    p_hv.add_argument("path", nargs="?", default=None)
+    p_hv.set_defaults(func=cmd_handoff)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

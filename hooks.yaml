@@ -1,0 +1,13 @@
+version: 1
+hooks:
+  - id: block-dangerous-shell
+    phase: pre_shell
+    command: builtin:shell-guard
+    fail_closed: true
+    targets: [claude, codex, gemini, cursor]
+
+  - id: batten-check
+    phase: pre_stop
+    command: batten check
+    fail_closed: false
+    targets: [claude, codex, gemini, cursor]

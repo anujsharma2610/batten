@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      publish_target:
+        description: "Publish target (dry-run or testpypi)"
+        required: true
+        default: "dry-run"
+        type: choice
+        options: [dry-run, testpypi]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify release tag matches pyproject.toml
+        if: github.event_name == 'release'
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          test "$TAG" = "$PKG_VER"
+      - name: Run full verification suite
+        run: |
+          python3 bin/batten check --verify-invariants
+          python3 bin/batten audit
+          python3 -m unittest discover -s tests -v
+          python3 bin/batten bundle --out /tmp/batten-release-bundle
+          cmp dist/batten /tmp/batten-release-bundle
+      - name: Build wheel, sdist, and checksums
+        run: |
+          mkdir -p release-dist/pypi release-dist/assets
+          uv build --out-dir release-dist/pypi
+          uvx twine check release-dist/pypi/*
+          cp dist/batten release-dist/assets/batten
+          (cd release-dist && sha256sum assets/batten pypi/*.whl pypi/*.tar.gz > assets/SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: release-dist/
+
+  verify-wheel:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.14"]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: release-dist/
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install wheel in clean venv and test consumer flow
+        run: |
+          uv venv /tmp/verify-venv --python ${{ matrix.python-version }}
+          uv pip install --python /tmp/verify-venv/bin/python release-dist/pypi/*.whl
+          mkdir -p /tmp/verify-consumer && cd /tmp/verify-consumer
+          git init -q
+          /tmp/verify-venv/bin/batten init
+          /tmp/verify-venv/bin/batten compile
+          /tmp/verify-venv/bin/batten check
+          /tmp/verify-venv/bin/batten audit
+
+  publish-testpypi:
+    needs: verify-wheel
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/batten
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: release-dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: release-dist/pypi/
+          attestations: true
+
+  publish-pypi:
+    needs: verify-wheel
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/batten
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: release-dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: release-dist/pypi/
+          attestations: true
+
+  attach-release-assets:
+    needs: publish-pypi
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: release-dist/
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" \
+            release-dist/assets/batten \
+            release-dist/assets/SHA256SUMS \
+            --clobber

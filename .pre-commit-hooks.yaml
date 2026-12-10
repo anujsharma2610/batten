@@ -1,0 +1,11 @@
+- id: batten-check
+  name: Batten Deterministic Check
+  entry: batten check
+  language: python
+  pass_filenames: false
+
+- id: batten-audit
+  name: Batten Security & Capability Audit
+  entry: batten audit
+  language: python
+  pass_filenames: false

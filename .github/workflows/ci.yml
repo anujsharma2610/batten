@@ -1,0 +1,73 @@
+name: Batten CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.14"
+          - os: macos-latest
+            python-version: "3.14"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Deterministic checks, executable invariants & security audit
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$PR_BASE_SHA" ]; then
+            python3 bin/batten check --verify-invariants --diff "$PR_BASE_SHA" --output-format github
+          else
+            python3 bin/batten check --verify-invariants --output-format github
+          fi
+          python3 bin/batten audit --output-format github
+          python3 bin/batten shed
+          python3 bin/batten status
+      - name: Standalone bundle & unit test suite
+        run: |
+          python3 bin/batten bundle --out /tmp/batten-ci-bundle
+          cmp dist/batten /tmp/batten-ci-bundle
+          python3 dist/batten check --verify-invariants
+          python3 -m unittest discover -s tests -v
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel
+        run: uv build --out-dir dist-pkg
+      - name: Validate package metadata
+        run: uvx twine check dist-pkg/*
+      - name: Smoke-test wheel in clean consumer repo
+        run: |
+          uv venv /tmp/batten-smoke-venv --python 3.12
+          uv pip install --python /tmp/batten-smoke-venv/bin/python dist-pkg/*.whl
+          mkdir -p /tmp/batten-consumer && cd /tmp/batten-consumer
+          git init -q
+          /tmp/batten-smoke-venv/bin/batten init
+          /tmp/batten-smoke-venv/bin/batten compile
+          /tmp/batten-smoke-venv/bin/batten check
+          /tmp/batten-smoke-venv/bin/batten audit

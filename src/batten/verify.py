@@ -1,0 +1,212 @@
+"""Part 2 & 3: tests-not-weakened, success-is-silent runner, Clean Evaluator gate, and handoff."""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+MAX_SILENT_TAIL_CHARS = 4_000
+VALID_VERDICTS = {"PASS", "FAIL_FIXABLE", "FAIL_TEST_TAMPERING", "ESCALATE_IMPOSSIBLE_SPEC"}
+VALID_NEXT_ACTIONS = {"MERGE_READY", "RETURN_TO_GENERATOR", "HALT_FOR_HUMAN"}
+
+
+def check_tests_not_weakened(root: Path, base_ref: str) -> list[str]:
+    """Scan git diff against base_ref for test-weakening anti-patterns (JS/TS/Python)."""
+    proc = subprocess.run(
+        ["git", "diff", "--unified=0", base_ref],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return [f"git diff {base_ref} failed: {proc.stderr.strip()}"]
+
+    errors: list[str] = []
+    current_file = ""
+    added_asserts = 0
+    removed_asserts = 0
+    weak_patterns = [
+        (re.compile(r"\.(skip|only)\s*\("), "test .skip/.only added"),
+        (re.compile(r"\bx(it|describe|test)\s*\("), "disabled xit/xdescribe/xtest added"),
+        (re.compile(r"@pytest\.mark\.(skip|xfail)"), "pytest skip/xfail added"),
+        (re.compile(r"(@ts-ignore|@ts-nocheck|eslint-disable)"), "typecheck/lint suppression added"),
+    ]
+    assert_re = re.compile(
+        r"(?:\b(expect|assertEqual|assertTrue|assertFalse|assertRaises|assertIn|assertNotIn)\s*\(|\bassert\s+\S)"
+    )
+
+    for line in proc.stdout.splitlines():
+        if line.startswith("--- a/"):
+            current_file = line[6:]
+            continue
+        if line.startswith("+++ b/"):
+            current_file = line[6:]
+            continue
+        if line.startswith("+++ /dev/null") or line.startswith("--- /dev/null"):
+            continue
+        is_test_file = bool(re.search(r"(test|spec)", current_file, re.IGNORECASE))
+        if line.startswith("+") and not line.startswith("+++"):
+            content = line[1:]
+            for pat, msg in weak_patterns:
+                if pat.search(content):
+                    errors.append(f"{current_file}: {msg} -> {content.strip()}")
+            if is_test_file and assert_re.search(content):
+                added_asserts += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            content = line[1:]
+            if is_test_file and assert_re.search(content):
+                removed_asserts += 1
+
+    if removed_asserts > added_asserts:
+        errors.append(
+            f"tests-not-weakened: net assertion drop detected (-{removed_asserts} / +{added_asserts})"
+        )
+    return errors
+
+
+def run_silent(stage: str, cmd: list[str], cwd: Path, timeout_sec: int = 300) -> int:
+    """Success-is-silent wrapper: emits 1 line on exit 0; writes full log + bounded tail on failure."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"✗ {stage} timed out after {timeout_sec}s", file=sys.stderr)
+        return 124
+
+    if proc.returncode == 0:
+        print(f"✓ {stage}")
+        return 0
+
+    combined = (proc.stdout or "") + ("\n" if proc.stdout and proc.stderr else "") + (proc.stderr or "")
+    log_dir = Path(tempfile.gettempdir()) / "batten-logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    safe_stage = re.sub(r"[^a-zA-Z0-9_-]", "_", stage)
+    log_file = log_dir / f"{safe_stage}.log"
+    log_file.write_text(combined, encoding="utf-8")
+
+    tail = combined[-MAX_SILENT_TAIL_CHARS:]
+    print(f"✗ {stage} failed (exit {proc.returncode}; full log: {log_file})", file=sys.stderr)
+    if tail.strip():
+        print(tail, file=sys.stderr)
+    return proc.returncode
+
+
+def evaluate_verdict_gate(
+    report_path: Path,
+    max_iterations: int = 5,
+    prev_report_path: Path | None = None,
+) -> tuple[str, list[str]]:
+    """Fail-closed evaluator gate enforcing criteria completeness, assertion baseline, and oscillation checks."""
+    errors: list[str] = []
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return "HALT_FOR_HUMAN", [f"invalid eval-report.json: {exc}"]
+
+    req = {"run_id", "iteration", "verdict", "test_integrity", "criteria_scores", "defects", "next_action"}
+    missing = req - set(data.keys())
+    if missing:
+        return "HALT_FOR_HUMAN", [f"eval-report.json missing keys: {sorted(missing)}"]
+
+    verdict = data["verdict"]
+    if verdict not in VALID_VERDICTS:
+        errors.append(f"invalid verdict: {verdict}")
+    if data["next_action"] not in VALID_NEXT_ACTIONS:
+        errors.append(f"invalid next_action: {data['next_action']}")
+
+    ti = data["test_integrity"]
+    if not isinstance(ti, dict) or not ti.get("passed", False):
+        return "HALT_FOR_HUMAN", errors + ["test_integrity.passed is false — halting for human review"]
+    executed = ti.get("assertions_executed")
+    baseline = ti.get("assertions_baseline")
+    if isinstance(executed, int) and isinstance(baseline, int) and executed < baseline:
+        return "HALT_FOR_HUMAN", errors + [
+            f"test_integrity regression: assertions_executed ({executed}) < assertions_baseline ({baseline})"
+        ]
+
+    if verdict in {"FAIL_TEST_TAMPERING", "ESCALATE_IMPOSSIBLE_SPEC"}:
+        return "HALT_FOR_HUMAN", errors + [f"immediate circuit breaker triggered by {verdict}"]
+
+    criteria = data.get("criteria_scores")
+    if not isinstance(criteria, list) or not criteria:
+        return "HALT_FOR_HUMAN", errors + ["criteria_scores must be a non-empty list"]
+
+    if verdict == "PASS":
+        unpassed = [c.get("criterion_id", "?") for c in criteria if not c.get("passed", False)]
+        if unpassed:
+            errors.append(f"verdict='PASS' contradicts unpassed criteria: {unpassed}")
+        if errors:
+            return "HALT_FOR_HUMAN", errors
+        return "MERGE_READY", []
+
+    if errors:
+        return "HALT_FOR_HUMAN", errors
+
+    iteration = int(data.get("iteration", 1))
+    if iteration >= max_iterations:
+        return "HALT_FOR_HUMAN", [f"max iterations reached ({iteration}/{max_iterations})"]
+
+    if prev_report_path and prev_report_path.exists():
+        prev = json.loads(prev_report_path.read_text(encoding="utf-8"))
+        prev_failed = {c["criterion_id"] for c in prev.get("criteria_scores", []) if not c.get("passed")}
+        curr_failed = {c["criterion_id"] for c in criteria if not c.get("passed")}
+        prev_blockers = sum(1 for d in prev.get("defects", []) if d.get("severity") == "blocker")
+        curr_blockers = sum(1 for d in data.get("defects", []) if d.get("severity") == "blocker")
+        if curr_failed and curr_failed == prev_failed and curr_blockers >= prev_blockers:
+            return "HALT_FOR_HUMAN", [
+                f"oscillation detected: identical failing criteria {sorted(curr_failed)} with no blocker reduction"
+            ]
+
+    return "RETURN_TO_GENERATOR", []
+
+
+def init_handoff(root: Path, task_id: str, goal: str, verify_cmd: str, spec_ref: str = "", smoke_cmd: str = "", path: Path | None = None) -> Path:
+    target = path if path else root / ".agent" / "handoff.json"
+    sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip() or "0000000"
+    branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip() or "main"
+    payload = {
+        "schema": "handoff/v1",
+        "base_sha": sha,
+        "branch": branch,
+        "smoke_cmd": smoke_cmd,
+        "active_task": {
+            "id": task_id,
+            "spec_ref": spec_ref,
+            "goal": goal,
+            "verify_cmd": verify_cmd,
+            "passes": False,
+        },
+        "remaining_ids": [],
+        "touched_files": [],
+        "falsified": [],
+        "next_action": f"Implement {task_id}, run verify_cmd, set passes=true only on exit 0.",
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return target
+
+
+def validate_handoff(target: Path) -> tuple[bool, str]:
+    if not target.exists():
+        return False, f"handoff file not found: {target}"
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return False, f"invalid JSON in {target}: {exc}"
+    req = {"schema", "base_sha", "branch", "smoke_cmd", "active_task", "remaining_ids", "touched_files", "falsified", "next_action"}
+    missing = req - set(data.keys())
+    if missing or data.get("schema") != "handoff/v1":
+        return False, f"invalid handoff.json (missing={sorted(missing)}, schema={data.get('schema')})"
+    at = data["active_task"]
+    if not isinstance(at, dict) or not {"id", "spec_ref", "goal", "verify_cmd", "passes"}.issubset(at.keys()):
+        return False, "invalid active_task in handoff.json"
+    return True, f"handoff valid ({at['id']}, passes={at['passes']}, remaining={len(data['remaining_ids'])})"

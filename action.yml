@@ -1,0 +1,29 @@
+name: Batten Check
+description: Run deterministic Batten checks (closed skill inventory, strict 6-key SKILL.md, AGENTS.md budget, security audit, and tests-not-weakened).
+inputs:
+  diff_base:
+    description: Git base ref for tests-not-weakened diff check (e.g. origin/main)
+    required: false
+    default: ""
+  run_audit:
+    description: Run static security and capability audit on skills and hooks
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Run Batten Check
+      shell: bash
+      env:
+        BATTEN_DIFF_BASE: ${{ inputs.diff_base }}
+        BATTEN_RUN_AUDIT: ${{ inputs.run_audit }}
+      run: |
+        if [ -n "$BATTEN_DIFF_BASE" ]; then
+          python3 "${{ github.action_path }}/bin/batten" check --diff "$BATTEN_DIFF_BASE"
+        else
+          python3 "${{ github.action_path }}/bin/batten" check
+        fi
+        if [ "$BATTEN_RUN_AUDIT" = "true" ]; then
+          python3 "${{ github.action_path }}/bin/batten" audit
+        fi

@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Batten Proof-Carrying PR Evidence Bundle",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "created_at",
+    "commit_sha",
+    "base_ref",
+    "diff_sha256",
+    "changed_files",
+    "intent_ref",
+    "risk_tier",
+    "producer",
+    "verifier",
+    "checks",
+    "unverified_gaps",
+    "verdict"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "created_at": { "type": "integer", "minimum": 0 },
+    "commit_sha": { "type": "string", "minLength": 1 },
+    "base_ref": { "type": "string" },
+    "diff_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "changed_files": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "intent_ref": { "type": "string" },
+    "risk_tier": { "enum": ["low", "medium", "high", "critical"] },
+    "producer": { "type": "string", "minLength": 1 },
+    "verifier": { "type": "string", "minLength": 1 },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "command", "status", "exit_code", "duration_ms", "output_sha256"],
+        "properties": {
+          "name": { "type": "string" },
+          "command": { "type": "string" },
+          "status": { "enum": ["pass", "fail", "unable_to_verify"] },
+          "exit_code": { "type": "integer" },
+          "duration_ms": { "type": "integer", "minimum": 0 },
+          "output_sha256": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "unverified_gaps": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "verdict": { "enum": ["pass", "needs_review", "blocked"] }
+  }
+}

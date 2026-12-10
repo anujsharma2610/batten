@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentSessionHandoff",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "base_sha",
+    "branch",
+    "smoke_cmd",
+    "active_task",
+    "remaining_ids",
+    "touched_files",
+    "falsified",
+    "next_action"
+  ],
+  "properties": {
+    "schema": { "const": "handoff/v1" },
+    "base_sha": { "type": "string", "minLength": 7, "maxLength": 40 },
+    "branch": { "type": "string", "minLength": 1 },
+    "smoke_cmd": { "type": "string" },
+    "active_task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "spec_ref", "goal", "verify_cmd", "passes"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "spec_ref": { "type": "string" },
+        "goal": { "type": "string", "minLength": 1 },
+        "verify_cmd": { "type": "string", "minLength": 1 },
+        "passes": { "type": "boolean" }
+      }
+    },
+    "remaining_ids": { "type": "array", "items": { "type": "string" } },
+    "touched_files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "lines", "note"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "lines": { "type": "string" },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "falsified": { "type": "array", "items": { "type": "string" } },
+    "next_action": { "type": "string", "minLength": 1 }
+  }
+}

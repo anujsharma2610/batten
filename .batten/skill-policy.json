@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "skills": {
+    "batten-delta-plan": {
+      "source": "local",
+      "version": "1.0.0",
+      "commit": "8e6e06d5b67e3b825e519acaa3b1b62fcb5d4537",
+      "path": "skills/batten-delta-plan",
+      "sha256": "24714242f9cd5ffbf0e6facf90a220bd8ce9d800528b1b59551c09ee0a7adf1b",
+      "receipt_base_sha256": "24714242f9cd5ffbf0e6facf90a220bd8ce9d800528b1b59551c09ee0a7adf1b",
+      "capabilities": {
+        "shell": true,
+        "network_hosts": [],
+        "write_paths": []
+      }
+    },
+    "batten-evaluate-clean": {
+      "source": "local",
+      "version": "1.0.0",
+      "commit": "8e6e06d5b67e3b825e519acaa3b1b62fcb5d4537",
+      "path": "skills/batten-evaluate-clean",
+      "sha256": "fb092041db13c6d607775e800958233459bf1479aa0ee09530450dc6d25bb7bd",
+      "receipt_base_sha256": "fb092041db13c6d607775e800958233459bf1479aa0ee09530450dc6d25bb7bd",
+      "capabilities": {
+        "shell": true,
+        "network_hosts": [],
+        "write_paths": []
+      }
+    },
+    "batten-orient": {
+      "source": "local",
+      "version": "1.0.0",
+      "commit": "8e6e06d5b67e3b825e519acaa3b1b62fcb5d4537",
+      "path": "skills/batten-orient",
+      "sha256": "ec6de19a1a08255efe679ec360654023dc6b70210c35a1a4ee75a164a7e5dfe5",
+      "receipt_base_sha256": "ec6de19a1a08255efe679ec360654023dc6b70210c35a1a4ee75a164a7e5dfe5",
+      "capabilities": {
+        "shell": true,
+        "network_hosts": [],
+        "write_paths": []
+      }
+    },
+    "batten-shed-rules": {
+      "source": "local",
+      "version": "1.0.0",
+      "commit": "8e6e06d5b67e3b825e519acaa3b1b62fcb5d4537",
+      "path": "skills/batten-shed-rules",
+      "sha256": "ecfd480fedb9375ac3d259838af538922ed2cd45dfe3bbca5b1a39179094ee3d",
+      "receipt_base_sha256": "ecfd480fedb9375ac3d259838af538922ed2cd45dfe3bbca5b1a39179094ee3d",
+      "capabilities": {
+        "shell": true,
+        "network_hosts": [],
+        "write_paths": []
+      }
+    },
+    "batten-skill-audit": {
+      "source": "local",
+      "version": "1.0.0",
+      "commit": "8e6e06d5b67e3b825e519acaa3b1b62fcb5d4537",
+      "path": "skills/batten-skill-audit",
+      "sha256": "78a49c3e86894da69358b7e5d784ccbd836d6ec3a6ae692b477e220dd31c801a",
+      "receipt_base_sha256": "78a49c3e86894da69358b7e5d784ccbd836d6ec3a6ae692b477e220dd31c801a",
+      "capabilities": {
+        "shell": true,
+        "network_hosts": [],
+        "write_paths": []
+      }
+    }
+  }
+}

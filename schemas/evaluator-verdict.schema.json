@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CleanContextEvaluatorVerdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "iteration",
+    "verdict",
+    "test_integrity",
+    "criteria_scores",
+    "defects",
+    "next_action"
+  ],
+  "properties": {
+    "run_id": { "type": "string", "minLength": 1 },
+    "iteration": { "type": "integer", "minimum": 1 },
+    "verdict": {
+      "type": "string",
+      "enum": ["PASS", "FAIL_FIXABLE", "FAIL_TEST_TAMPERING", "ESCALATE_IMPOSSIBLE_SPEC"]
+    },
+    "test_integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed", "assertions_executed", "assertions_baseline", "violations"],
+      "properties": {
+        "passed": { "type": "boolean" },
+        "assertions_executed": { "type": "integer", "minimum": 0 },
+        "assertions_baseline": { "type": "integer", "minimum": 0 },
+        "violations": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "criteria_scores": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["criterion_id", "score", "hard_threshold", "passed", "evidence_ref"],
+        "properties": {
+          "criterion_id": { "type": "string", "minLength": 1 },
+          "score": { "type": "number", "minimum": 0, "maximum": 10 },
+          "hard_threshold": { "type": "number", "minimum": 0, "maximum": 10 },
+          "passed": { "type": "boolean" },
+          "evidence_ref": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "defects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "criterion_id", "location", "expected", "actual", "repro_command"],
+        "properties": {
+          "severity": { "type": "string", "enum": ["blocker", "major", "minor"] },
+          "criterion_id": { "type": "string", "minLength": 1 },
+          "location": { "type": "string", "minLength": 1 },
+          "expected": { "type": "string", "minLength": 1 },
+          "actual": { "type": "string", "minLength": 1 },
+          "repro_command": { "type": "string" }
+        }
+      }
+    },
+    "next_action": {
+      "type": "string",
+      "enum": ["MERGE_READY", "RETURN_TO_GENERATOR", "HALT_FOR_HUMAN"]
+    }
+  }
+}

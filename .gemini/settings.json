@@ -1,0 +1,54 @@
+{
+  "context": {
+    "fileName": [
+      "AGENTS.md",
+      "GEMINI.md"
+    ]
+  },
+  "_batten_managed_hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./bin/batten hook --adapter gemini pre_shell -- builtin:shell-guard"
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./bin/batten hook --adapter gemini pre_stop -- python3 ./bin/batten check"
+          }
+        ]
+      }
+    ]
+  },
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./bin/batten hook --adapter gemini pre_shell -- builtin:shell-guard"
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./bin/batten hook --adapter gemini pre_stop -- python3 ./bin/batten check"
+          }
+        ]
+      }
+    ]
+  }
+}

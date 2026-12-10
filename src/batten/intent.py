@@ -1,0 +1,610 @@
+"""Part 1c: Executable Invariants — semantic domain contracts, strict POSIX globs, @batten#anchor validation, superseded_by chains, and verify: bindings."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from .context import _fence_open_marker, _is_fence_close, normalize_text
+
+VALID_INTENT_STATUSES = {"active", "draft", "superseded", "deprecated"}
+INTENT_ID_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+$")
+# Built by concatenation so this file never self-matches its own anchor regex
+_BATTEN_TAG = "@" + "batten"
+ANCHOR_LINE_RE = re.compile(
+    r"(?:^|\s)(?:#|//|/\*|--)\s*" + re.escape(_BATTEN_TAG) + r"\s+(\S+)"
+)
+MD_ANCHOR_RE = re.compile(
+    r"<!--\s*" + re.escape(_BATTEN_TAG) + r"\s+(\S+?)\s*-->"
+)
+INTENT_SOURCE_EXTS = {".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".sh", ".swift", ".kt"}
+INTENT_SKIP_DIRS = {".git", "node_modules", "dist", "build", "__pycache__", ".venv", "venv"}
+MAX_INTENT_SCAN_BYTES = 2_000_000
+
+
+def _build_fence_mask(lines: list[str]) -> list[bool]:
+    """CommonMark-compliant per-line fenced-code mask (matches OpenSpec code-fence.ts)."""
+    mask = [False] * len(lines)
+    active: tuple[str, int] | None = None
+    for idx, line in enumerate(lines):
+        if active is None:
+            opened = _fence_open_marker(line)
+            if opened is not None:
+                active = opened
+                mask[idx] = True
+        else:
+            mask[idx] = True
+            if _is_fence_close(line, active):
+                active = None
+    return mask
+
+
+def _parse_intent_frontmatter(md_path: Path) -> tuple[dict[str, Any] | None, str, list[str]]:
+    """Parse YAML frontmatter supporting inline lists and multiline '- item' lists."""
+    text = normalize_text(md_path.read_text(encoding="utf-8"))
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None, text, [f"{md_path}: missing YAML frontmatter starting with '---' on line 1"]
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return None, text, [f"{md_path}: unterminated YAML frontmatter"]
+
+    fm: dict[str, Any] = {}
+    errors: list[str] = []
+    list_key: str | None = None
+
+    for raw in lines[1:end_idx]:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        stripped = raw.lstrip()
+        if stripped.startswith("- ") and list_key is not None:
+            fm.setdefault(list_key, []).append(stripped[2:].strip().strip("\"'"))
+            continue
+        list_key = None
+        if ":" not in raw:
+            errors.append(f"{md_path}: malformed YAML line '{stripped}'")
+            continue
+        k, v = raw.split(":", 1)
+        k = k.strip()
+        v = v.strip()
+        if k in fm:
+            errors.append(f"{md_path}: duplicate YAML key '{k}'")
+            continue
+        if not v:
+            fm[k] = []
+            list_key = k
+        elif v.startswith("[") and v.endswith("]"):
+            inner = v[1:-1].strip()
+            fm[k] = [item.strip().strip("\"'") for item in inner.split(",") if item.strip()] if inner else []
+        else:
+            fm[k] = v.strip("\"'")
+
+    body = "\n".join(lines[end_idx + 1 :]).strip()
+    return fm, body, errors
+
+
+def _strip_dot_slash(p: str) -> str:
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX path glob into a regex where '*' does NOT cross '/' and '**' matches across directories."""
+    pat = _strip_dot_slash(pattern)
+    i = 0
+    n = len(pat)
+    out = ["^"]
+    while i < n:
+        ch = pat[i]
+        if ch == "*":
+            if i + 1 < n and pat[i + 1] == "*":
+                if i + 2 < n and pat[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _glob_matches(rel_posix: str, pattern: str) -> bool:
+    """Match repo-relative POSIX path against strict POSIX glob ('*' stays within one dir; '**' is recursive)."""
+    return bool(_glob_to_regex(pattern).match(_strip_dot_slash(rel_posix)))
+
+
+def _extract_heading_slugs(body: str) -> set[str]:
+    slugs: set[str] = set()
+    lines = body.splitlines()
+    mask = _build_fence_mask(lines)
+    for idx, line in enumerate(lines):
+        if mask[idx]:
+            continue
+        hm = re.match(r"^#{1,6}\s+(.+)$", line)
+        if hm:
+            raw_heading = hm.group(1).replace("`", "").strip().lower()
+            slug = re.sub(r"[^a-z0-9\s_-]", "", raw_heading)
+            slug = re.sub(r"\s+", "-", slug).strip("-")
+            if slug:
+                slugs.add(slug)
+    return slugs
+
+
+def _has_bare_inferred(body: str) -> bool:
+    """Return True if bare [inferred] appears outside fenced code blocks and inline backticks."""
+    lines = body.splitlines()
+    mask = _build_fence_mask(lines)
+    for idx, line in enumerate(lines):
+        if mask[idx]:
+            continue
+        low = line.lower()
+        if low.count("[inferred]") - low.count("`[inferred]") > 0:
+            return True
+    return False
+
+
+def _is_nested_batten_root(dirpath: Path, root: Path) -> bool:
+    return dirpath != root and (dirpath / "batten" / "invariants").is_dir()
+
+
+def _iter_repo_files(root: Path) -> list[str]:
+    files: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dp = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if d not in INTENT_SKIP_DIRS]
+        if _is_nested_batten_root(dp, root):
+            dirnames[:] = []
+            continue
+        for fn in filenames:
+            fp = dp / fn
+            if not fp.is_symlink():
+                files.append(fp.relative_to(root).as_posix())
+    return files
+
+
+def load_invariants(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Single canonical walker for batten/invariants/**/*.md (shared by check, context, status, and verifiers)."""
+    inv_dir = root / "batten" / "invariants"
+    if not inv_dir.exists():
+        return {}, []
+
+    invariants: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+
+    for md in sorted(inv_dir.rglob("*.md")):
+        if md.is_symlink():
+            errors.append(f"symlink forbidden in batten/invariants: {md.relative_to(root).as_posix()}")
+            continue
+        fm, body, fm_errs = _parse_intent_frontmatter(md)
+        errors.extend(fm_errs)
+        if fm is None:
+            continue
+
+        rel = md.relative_to(root).as_posix()
+        inv_id = str(fm.get("id", ""))
+        status = str(fm.get("status", "")).lower()
+        applies_to = fm.get("applies_to", [])
+        verify_list = fm.get("verify", [])
+        superseded_by = str(fm.get("superseded_by", "") or "")
+
+        if not inv_id or not INTENT_ID_RE.match(inv_id):
+            errors.append(f"{rel}: invalid 'id' ({inv_id!r}); expected semantic domain.slug (e.g., auth.rotate-token)")
+            continue
+        if inv_id in invariants:
+            errors.append(f"{rel}: duplicate invariant id '{inv_id}' (already defined in {invariants[inv_id]['file']})")
+            continue
+        if status not in VALID_INTENT_STATUSES:
+            errors.append(f"{rel}: invalid status '{status}' (allowed: {sorted(VALID_INTENT_STATUSES)})")
+        if not isinstance(applies_to, list) or not applies_to:
+            errors.append(f"{rel}: 'applies_to' must be a non-empty list of file globs")
+        if not isinstance(verify_list, list):
+            errors.append(f"{rel}: 'verify' must be a list of executable test/sensor targets")
+            verify_list = []
+        if status == "active":
+            if _has_bare_inferred(body):
+                errors.append(f"{rel}: '[inferred]' claim forbidden in active invariant")
+            if not verify_list:
+                errors.append(f"{rel}: active invariant '{inv_id}' must declare at least one 'verify' target")
+        if status == "superseded" and not superseded_by:
+            errors.append(f"{rel}: superseded invariant '{inv_id}' must declare 'superseded_by: <replacement.id>'")
+
+        summary = ""
+        m_contract = re.search(r"##\s+Contract\s*\n+([^\n#]+)", body)
+        if m_contract:
+            summary = m_contract.group(1).strip()
+        else:
+            for ln in body.splitlines():
+                if ln.strip() and not ln.lstrip().startswith("#"):
+                    summary = ln.strip()
+                    break
+
+        invariants[inv_id] = {
+            "id": inv_id,
+            "file": rel,
+            "status": status,
+            "applies_to": applies_to if isinstance(applies_to, list) else [],
+            "verify": verify_list,
+            "superseded_by": superseded_by,
+            "anchors": sorted(_extract_heading_slugs(body)),
+            "summary": summary,
+            "body": body,
+        }
+
+    return invariants, errors
+
+
+def _check_verify_target_exists(root: Path, inv_file: str, target: str) -> str | None:
+    """Verify that a bound test or file target actually exists on disk (blocks silent test deletion)."""
+    if target.startswith("cmd:"):
+        return None
+    if "::" in target:
+        file_part, symbol = target.split("::", 1)
+        fp = root / file_part
+        if not fp.is_file():
+            return f"{inv_file}: bound verify file not found '{file_part}'"
+        content = fp.read_text(encoding="utf-8", errors="replace")
+        if not re.search(rf"\bdef\s+{re.escape(symbol)}\b|\b{re.escape(symbol)}\b", content):
+            return f"{inv_file}: bound verify symbol '{symbol}' not found in '{file_part}'"
+        return None
+    fp = root / target
+    if not fp.exists():
+        return f"{inv_file}: bound verify path not found '{target}'"
+    return None
+
+
+def _collect_file_anchors(fp: Path, content: str) -> list[tuple[int, str]]:
+    """Collect (lineno, raw_token) for @batten anchors in code comments or Markdown HTML comments outside code fences."""
+    found: list[tuple[int, str]] = []
+    lines = content.splitlines()
+    if fp.suffix.lower() == ".md":
+        mask = _build_fence_mask(lines)
+        for lineno, line in enumerate(lines, 1):
+            if mask[lineno - 1]:
+                continue
+            for m in MD_ANCHOR_RE.finditer(line):
+                found.append((lineno, m.group(1)))
+    else:
+        for lineno, line in enumerate(lines, 1):
+            m = ANCHOR_LINE_RE.search(line)
+            if m:
+                token = m.group(1).rstrip(",;)")
+                found.append((lineno, token))
+    return found
+
+
+def check_invariants(root: Path) -> list[str]:
+    """Validate batten/invariants/, superseded_by chains, rotted applies_to globs, verify: sensors, and @batten#anchor links."""
+    invariants, errors = load_invariants(root)
+    repo_files = _iter_repo_files(root) if invariants else []
+
+    # 1. Validate superseded_by chains (including multi-node cycles), bound verify targets, and per-glob applies_to matches
+    for inv in invariants.values():
+        sup = inv.get("superseded_by")
+        if sup:
+            if sup == inv["id"]:
+                errors.append(f"{inv['file']}: invariant '{inv['id']}' cannot supersede itself")
+            elif sup not in invariants:
+                errors.append(f"{inv['file']}: superseded_by '{sup}' does not exist under batten/invariants/")
+            else:
+                seen_chain = {inv["id"]}
+                cur_id = sup
+                while cur_id and cur_id in invariants:
+                    if cur_id in seen_chain:
+                        errors.append(f"{inv['file']}: superseded_by cycle detected involving '{inv['id']}' and '{cur_id}'")
+                        break
+                    seen_chain.add(cur_id)
+                    cur_id = invariants[cur_id].get("superseded_by") or ""
+
+        if inv["status"] != "active":
+            continue
+        for target in inv["verify"]:
+            err = _check_verify_target_exists(root, inv["file"], target)
+            if err:
+                errors.append(err)
+
+        for g in inv["applies_to"]:
+            if not any(_glob_matches(rf, g) for rf in repo_files):
+                errors.append(
+                    f"{inv['file']}: active invariant '{inv['id']}' applies_to glob '{g}' matches 0 files in repo. Fix: update applies_to globs or deprecate/supersede the invariant."
+                )
+
+    # 2. Scan source & Markdown files for @batten <id>[#<heading>] references (skipping nested sub-corpora)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dp = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if d not in INTENT_SKIP_DIRS]
+        if _is_nested_batten_root(dp, root):
+            dirnames[:] = []
+            continue
+        for fn in filenames:
+            fp = dp / fn
+            if fp.is_symlink() or (fp.suffix not in INTENT_SOURCE_EXTS and fp.suffix.lower() != ".md"):
+                continue
+            try:
+                if fp.stat().st_size > MAX_INTENT_SCAN_BYTES:
+                    continue
+                content = normalize_text(fp.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                continue
+            rel = fp.relative_to(root).as_posix()
+            for lineno, token in _collect_file_anchors(fp, content):
+                ref_id, sep, heading_slug = token.partition("#")
+                where = f"{rel}:{lineno}"
+                if sep and not heading_slug:
+                    errors.append(
+                        f"{where}: malformed @batten target '{token}' (empty '#heading' anchor)."
+                    )
+                    continue
+                if not INTENT_ID_RE.match(ref_id):
+                    errors.append(
+                        f"{where}: malformed @batten target '{token}' (expected domain.slug[#heading])."
+                    )
+                    continue
+                if ref_id not in invariants:
+                    errors.append(
+                        f"{where}: broken @batten {ref_id} (no invariant with id '{ref_id}' under batten/invariants/). Fix: create batten/invariants/... or update the anchor."
+                    )
+                    continue
+                target_inv = invariants[ref_id]
+                if target_inv["status"] == "superseded":
+                    rep = target_inv.get("superseded_by") or "replacement"
+                    errors.append(
+                        f"{where}: @batten {ref_id} points to superseded invariant ({target_inv['file']}). Fix: migrate anchor to @batten {rep}."
+                    )
+                elif target_inv["status"] == "deprecated":
+                    errors.append(
+                        f"{where}: @batten {ref_id} points to deprecated invariant ({target_inv['file']})."
+                    )
+                elif heading_slug and heading_slug not in set(target_inv.get("anchors", [])):
+                    errors.append(
+                        f"{where}: broken @batten {ref_id}#{heading_slug} (heading '#{heading_slug}' not found in {target_inv['file']})."
+                    )
+
+    return errors
+
+
+def validate_diff_ref(root: Path, diff_ref: str) -> str | None:
+    """Verify that diff_ref resolves to a valid Git revision before running diff-scoped checks."""
+    proc = subprocess.run(["git", "rev-parse", "--verify", diff_ref], cwd=str(root), capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "invalid revision").strip()
+        return f"invalid --diff ref '{diff_ref}': {detail}"
+    return None
+
+
+def _git_changed_paths(root: Path, diff_ref: str | None) -> list[str]:
+    args = ["git", "diff", "--name-only", "-z", f"{diff_ref}...HEAD"] if diff_ref else ["git", "diff", "--name-only", "-z", "HEAD"]
+    proc = subprocess.run(args, cwd=str(root), capture_output=True)
+    if proc.returncode != 0:
+        return []
+    paths = [p.decode("utf-8", errors="surrogateescape") for p in proc.stdout.split(b"\x00") if p]
+    if not diff_ref:
+        st = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=str(root), capture_output=True)
+        if st.returncode == 0:
+            paths.extend([p.decode("utf-8", errors="surrogateescape") for p in st.stdout.split(b"\x00") if p])
+    return sorted(set(paths))
+
+
+def resolve_context_invariants(
+    root: Path,
+    paths: list[str] | None = None,
+    diff_ref: str | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Return (resolved_paths, matching_active_invariants) for progressive-disclosure agent orientation."""
+    invariants, _ = load_invariants(root)
+    active = [inv for inv in invariants.values() if inv["status"] == "active"]
+
+    target_paths: list[str] = []
+    if paths:
+        for p in paths:
+            candidate = Path(p)
+            if candidate.is_absolute():
+                try:
+                    target_paths.append(candidate.resolve().relative_to(root.resolve()).as_posix())
+                except ValueError:
+                    target_paths.append(p)
+            else:
+                target_paths.append(_strip_dot_slash(Path(p).as_posix()))
+    else:
+        target_paths = _git_changed_paths(root, diff_ref)
+
+    if not target_paths:
+        return [], active
+
+    matched_ids: set[str] = set()
+    for rel in target_paths:
+        norm_rel = _strip_dot_slash(rel)
+        for inv in active:
+            if norm_rel == inv["file"]:
+                matched_ids.add(inv["id"])
+                continue
+            if any(_glob_matches(norm_rel, g) for g in inv["applies_to"]):
+                matched_ids.add(inv["id"])
+                continue
+            for v in inv["verify"]:
+                if not v.startswith("cmd:") and _strip_dot_slash(v.split("::", 1)[0]) == norm_rel:
+                    matched_ids.add(inv["id"])
+                    break
+        fp = root / rel
+        if fp.is_file() and (fp.suffix in INTENT_SOURCE_EXTS or fp.suffix.lower() == ".md"):
+            try:
+                content = normalize_text(fp.read_text(encoding="utf-8"))
+                for _, token in _collect_file_anchors(fp, content):
+                    ref_id = token.partition("#")[0]
+                    if ref_id in invariants and invariants[ref_id]["status"] == "active":
+                        matched_ids.add(ref_id)
+            except (OSError, UnicodeDecodeError):
+                pass
+
+    matched = [invariants[i] for i in sorted(matched_ids)]
+    return target_paths, matched
+
+
+def run_bound_invariant_verifiers(
+    root: Path,
+    paths: list[str] | None = None,
+    diff_ref: str | None = None,
+) -> list[str]:
+    """Execute bound verify: tests/commands for all matching active invariants (fails on skipped or non-executable targets)."""
+    _, matched = resolve_context_invariants(root, paths=paths, diff_ref=diff_ref)
+    errors: list[str] = []
+    seen_targets: set[str] = set()
+
+    for inv in matched:
+        for target in inv["verify"]:
+            if target in seen_targets:
+                continue
+            seen_targets.add(target)
+            if target.startswith("cmd:"):
+                cmd_str = target[4:].strip()
+                proc = subprocess.run(cmd_str, cwd=str(root), shell=True, capture_output=True, text=True, timeout=180)
+                if proc.returncode != 0:
+                    errors.append(f"invariant {inv['id']}: verify command failed ({cmd_str})")
+            elif "::" in target and target.split("::", 1)[0].endswith(".py"):
+                file_part, test_name = target.split("::", 1)
+                proc = subprocess.run(
+                    [sys.executable, "-m", "unittest", "-k", test_name, file_part],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                stderr = proc.stderr or ""
+                if proc.returncode != 0 or "Ran 0 tests" in stderr:
+                    errors.append(f"invariant {inv['id']}: bound test '{target}' failed or ran 0 tests")
+                elif re.search(r"\b(skipped|expected failures|unexpected successes)=", stderr):
+                    errors.append(
+                        f"invariant {inv['id']}: bound test '{target}' did not produce a clean passing outcome (skipped/expectedFailure cannot clear verification)"
+                    )
+            else:
+                errors.append(
+                    f"invariant {inv['id']}: bound verify target '{target}' is not executable (use 'tests/file.py::test_name' or 'cmd: <command>')"
+                )
+    return errors
+
+
+def create_invariant(
+    root: Path,
+    inv_id: str,
+    applies_to: list[str],
+    verify: list[str] | None = None,
+    summary: str = "",
+    status: str = "draft",
+) -> Path:
+    """Scaffold a new batten/invariants/<domain>/<slug>.md file without overwriting existing invariants."""
+    if not INTENT_ID_RE.match(inv_id):
+        raise ValueError(f"invalid invariant id '{inv_id}' (expected semantic domain.slug, e.g., auth.rotate-token)")
+    if status not in VALID_INTENT_STATUSES:
+        raise ValueError(f"invalid status '{status}' (allowed: {sorted(VALID_INTENT_STATUSES)})")
+    if not applies_to:
+        raise ValueError("at least one --applies glob is required")
+
+    existing, _ = load_invariants(root)
+    if inv_id in existing:
+        raise FileExistsError(f"invariant '{inv_id}' already exists at {existing[inv_id]['file']}")
+
+    domain, slug = inv_id.split(".", 1)
+    slug_file = slug.replace(".", "-") + ".md"
+    target = root / "batten" / "invariants" / domain / slug_file
+    if target.exists():
+        raise FileExistsError(f"file already exists: {target.relative_to(root).as_posix()}")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "---",
+        f"id: {inv_id}",
+        f"status: {status}",
+        "applies_to:",
+    ]
+    for g in applies_to:
+        lines.append(f"  - {g}")
+    lines.append("verify:")
+    for v in (verify or []):
+        lines.append(f"  - {v}")
+    lines.extend(
+        [
+            "---",
+            "",
+            f"# {inv_id}",
+            "",
+            "## Contract",
+            summary or "Describe the non-negotiable invariant that must hold for the scoped files.",
+            "",
+            "## Why",
+            "Record the failure mode or architectural rationale that motivated this invariant.",
+            "",
+        ]
+    )
+    target.write_text("\n".join(lines), encoding="utf-8")
+    return target
+
+
+def supersede_invariant(root: Path, old_id: str, new_id: str) -> Path:
+    """Mark an existing invariant as superseded and link superseded_by: <new_id>."""
+    if old_id == new_id:
+        raise ValueError("an invariant cannot supersede itself")
+    invariants, _ = load_invariants(root)
+    if old_id not in invariants:
+        raise FileNotFoundError(f"invariant '{old_id}' not found under batten/invariants/")
+    if new_id not in invariants:
+        raise FileNotFoundError(f"replacement invariant '{new_id}' not found under batten/invariants/")
+
+    old_path = root / invariants[old_id]["file"]
+    text = normalize_text(old_path.read_text(encoding="utf-8"))
+    lines = text.splitlines()
+    end_idx = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end_idx is None:
+        raise ValueError(f"{invariants[old_id]['file']}: unterminated YAML frontmatter")
+
+    new_fm: list[str] = []
+    replaced_status = False
+    replaced_sup = False
+    for ln in lines[1:end_idx]:
+        if re.match(r"^\s*status\s*:", ln):
+            new_fm.append("status: superseded")
+            replaced_status = True
+        elif re.match(r"^\s*superseded_by\s*:", ln):
+            new_fm.append(f"superseded_by: {new_id}")
+            replaced_sup = True
+        else:
+            new_fm.append(ln)
+    if not replaced_status:
+        new_fm.append("status: superseded")
+    if not replaced_sup:
+        new_fm.append(f"superseded_by: {new_id}")
+
+    updated = ["---", *new_fm, "---", *lines[end_idx + 1 :]]
+    old_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+    return old_path
+
+
+def format_context_markdown(paths: list[str], invariants: list[dict[str, Any]]) -> str:
+    scope = ", ".join(paths) if paths else "all active invariants"
+    lines = [f"# Batten Context ({scope})", ""]
+    if not invariants:
+        lines.append("No active invariants matched the target scope.")
+        return "\n".join(lines)
+    for inv in invariants:
+        lines.append(f"## `{inv['id']}` (`{inv['file']}`)")
+        if inv["summary"]:
+            lines.append(inv["summary"])
+        lines.append(f"- **Applies to:** {', '.join(f'`{g}`' for g in inv['applies_to'])}")
+        lines.append(f"- **Verify:** {', '.join(f'`{v}`' for v in inv['verify'])}")
+        lines.append("")
+    return "\n".join(lines).rstrip()
