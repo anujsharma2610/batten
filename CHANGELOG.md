@@ -2,6 +2,16 @@
 
 All notable changes to Batten are documented in this file.
 
+## [1.2.1] - 2026-12-11
+
+Real-world dogfooding fixes for third-party skill ecosystems (`npx skills`, Expo, Claude Code) and binary asset scanning.
+
+### Fixed
+- **Skip binary files in `batten audit`:** Binary assets (`.png`, `.jpg`, `.pdf`, `.woff2`, or files containing NUL bytes in the first 8 KiB) are no longer decoded as text or falsely flagged with `BATTEN-SEC-005` Unicode errors.
+- **External `skills-lock.json` compatibility:** `check_skills_lock()` and `audit` now detect third-party `npx skills` lockfiles (`computedHash`/`skillPath`/`sourceType`) instead of emitting per-skill Batten schema errors or false `BATTEN-SEC-008` capability violations.
+- **Official ecosystem `SKILL.md` frontmatter keys:** `version` (used by `expo/skills`) and `disable-model-invocation` (used by Claude Code skills) now emit advisory warnings rather than blocking `batten check` / `batten lock`, while arbitrary unknown keys remain hard errors.
+- **Doc-prose `.env` severity separation:** `.env` path mentions inside non-executable Markdown/text/CSV docs now emit advisory `warning` findings instead of blocking `error`s, while executable scripts, hooks, and `~/.ssh` / `.aws/credentials` references remain blocking errors.
+
 ## [1.2.0] - 2026-12-11
 
 Tightened executable invariant verification, unified CLI/MCP check and scope semantics, aligned skill lock validation, added monorepo package scoping, and cut static check latency by >2×.

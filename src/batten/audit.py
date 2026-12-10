@@ -7,7 +7,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from .skills import discover_skill_dirs, parse_skill_frontmatter
+from .skills import discover_skill_dirs, is_external_skills_lock, parse_skill_frontmatter
+
+BINARY_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf",
+    ".zip", ".tar", ".gz", ".woff", ".woff2", ".ttf", ".otf",
+    ".mp3", ".mp4", ".mov", ".wasm",
+}
+DOC_PROSE_EXTENSIONS = {".md", ".markdown", ".txt", ".csv", ".rst"}
+HIGH_RISK_CRED_PATH_RE = re.compile(r"(~/.ssh|/\.ssh/|\.aws/credentials)")
 
 SENSITIVE_PATTERNS = [
     ("BATTEN-SEC-001", re.compile(r"curl\s+[^|\n]+\|\s*(ba)?sh", re.IGNORECASE), "remote pipe-to-shell execution"),
@@ -34,7 +42,10 @@ RULE_DESCRIPTIONS = {
 
 def _scan_text_file(root: Path, fp: Path, findings: list[dict[str, Any]]) -> None:
     rel = fp.relative_to(root).as_posix()
-    if fp.suffix.lower() == ".md" and fp.stat().st_size > 1_000_000:
+    suffix = fp.suffix.lower()
+    if suffix in BINARY_EXTENSIONS:
+        return
+    if suffix == ".md" and fp.stat().st_size > 1_000_000:
         findings.append(
             {
                 "rule_id": "BATTEN-SEC-009",
@@ -46,22 +57,31 @@ def _scan_text_file(root: Path, fp: Path, findings: list[dict[str, Any]]) -> Non
         )
         return
     try:
-        raw_text = fp.read_bytes().decode("utf-8", errors="replace").lstrip("\ufeff")
-        lines = raw_text.splitlines()
+        raw_bytes = fp.read_bytes()
     except OSError:
         return
+    if b"\x00" in raw_bytes[:8192]:
+        return
+    raw_text = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
+    lines = raw_text.splitlines()
+    is_doc_prose = suffix in DOC_PROSE_EXTENSIONS and "scripts" not in Path(rel).parts
     raw_matched_rules: set[str] = set()
     for idx, line in enumerate(lines, 1):
         for rule_id, pat, reason in SENSITIVE_PATTERNS:
             if pat.search(line):
+                severity = "error"
+                prefix = "SECURITY"
+                if rule_id == "BATTEN-SEC-002" and is_doc_prose and not HIGH_RISK_CRED_PATH_RE.search(line):
+                    severity = "warning"
+                    prefix = "WARNING"
                 raw_matched_rules.add(rule_id)
                 findings.append(
                     {
                         "rule_id": rule_id,
-                        "severity": "error",
+                        "severity": severity,
                         "file": rel,
                         "line": idx,
-                        "message": f"SECURITY {rel}:{idx}: {reason}",
+                        "message": f"{prefix} {rel}:{idx}: {reason}",
                     }
                 )
 
@@ -114,8 +134,10 @@ def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
     if policy_path.exists():
         try:
             lock_data = json.loads(policy_path.read_text(encoding="utf-8"))
-            for name, entry in lock_data.get("skills", {}).items():
-                lock_caps[name] = entry.get("capabilities", {})
+            if not (policy_path.name == "skills-lock.json" and is_external_skills_lock(lock_data)):
+                for name, entry in lock_data.get("skills", {}).items():
+                    if isinstance(entry, dict):
+                        lock_caps[name] = entry.get("capabilities", {})
         except json.JSONDecodeError:
             findings.append(
                 {

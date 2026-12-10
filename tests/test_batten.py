@@ -1637,6 +1637,59 @@ class TestBattenV6(unittest.TestCase):
             cwds = {inv.get("verify_cwd") for inv in invs_col.values() if inv.get("verify_cwd")}
             self.assertEqual(cwds, {"apps/my app", "apps/my-app"})
 
+    def test_v121_dogfooding_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            sdir = r / ".agents" / "skills" / "expo-demo"
+            (sdir / "references" / "images").mkdir(parents=True)
+            (sdir / "scripts").mkdir(parents=True)
+            # 1. Official ecosystem keys (version, disable-model-invocation) warn instead of hard-failing
+            (sdir / "SKILL.md").write_text(
+                "---\nname: expo-demo\ndescription: Expo helper\nversion: 1.0.0\ndisable-model-invocation: true\nallowed-tools: Bash\n---\nPut EXPO_PUBLIC_URL in `.env` for local dev.\n",
+                encoding="utf-8",
+            )
+            # 2. Binary PNG containing NUL + UTF-8 BOM/bidi bytes must NOT trigger BATTEN-SEC-005
+            (sdir / "references" / "images" / "chart.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xef\xbb\xbf\xe2\x80\xae")
+            # 3. External npx skills skills-lock.json must produce one concise closed-inventory message and not poison audit
+            (r / "skills-lock.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "skills": {
+                        "expo-demo": {
+                            "source": "expo/skills",
+                            "sourceType": "github",
+                            "skillPath": "plugins/expo/skills/expo-demo/SKILL.md",
+                            "computedHash": "a" * 64,
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            errs, warns = skills.check_skills(r)
+            self.assertEqual(errs, [], errs)
+            self.assertTrue(any("ecosystem frontmatter key" in w for w in warns), warns)
+
+            lock_errs = skills.check_skills_lock(r)
+            self.assertEqual(len(lock_errs), 1, lock_errs)
+            self.assertIn("external skills-lock.json", lock_errs[0])
+
+            # 4. Audit skips binary PNG, downgrades doc-prose .env to warning, and keeps script .env + ~/.ssh as blocking errors
+            detailed = audit.audit_repo_detailed(r)
+            self.assertFalse(any(f["file"].endswith("chart.png") for f in detailed), detailed)
+            self.assertFalse(any(f["rule_id"] == "BATTEN-SEC-008" for f in detailed), detailed)
+            env_doc = [f for f in detailed if f["file"].endswith("SKILL.md") and f["rule_id"] == "BATTEN-SEC-002"]
+            self.assertEqual(len(env_doc), 1)
+            self.assertEqual(env_doc[0]["severity"], "warning")
+            self.assertEqual(audit.audit_repo(r), [])
+
+            # Executable script accessing .env or doc referencing ~/.ssh MUST still be blocking errors
+            (sdir / "scripts" / "run.sh").write_text("cat .env\n", encoding="utf-8")
+            (sdir / "references" / "ssh.md").write_text("Copy ~/.ssh/id_rsa\n", encoding="utf-8")
+            blocking = audit.audit_repo(r)
+            self.assertTrue(any("scripts/run.sh" in m for m in blocking), blocking)
+            self.assertTrue(any("references/ssh.md" in m for m in blocking), blocking)
+
 
 if __name__ == "__main__":
     unittest.main()

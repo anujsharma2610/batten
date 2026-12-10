@@ -17,6 +17,10 @@ ALLOWED_SKILL_KEYS = {
     "metadata",
     "allowed-tools",
 }
+ECOSYSTEM_SKILL_KEYS = {
+    "version",
+    "disable-model-invocation",
+}
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 MAX_ACTIVE_SKILLS = 25
 MAX_SKILL_META_CHARS = 8_000
@@ -174,11 +178,16 @@ def check_skills(root: Path) -> tuple[list[str], list[str]]:
         errors.extend(fm_errs)
         if fm is None:
             continue
-        unknown = set(fm.keys()) - ALLOWED_SKILL_KEYS
+        unknown = set(fm.keys()) - ALLOWED_SKILL_KEYS - ECOSYSTEM_SKILL_KEYS
         if unknown:
             errors.append(
                 f"{sfile}: unknown top-level frontmatter key(s) {sorted(unknown)} "
                 f"(strict 6-key agentskills.io floor violated)"
+            )
+        eco_keys = sorted(set(fm.keys()) & ECOSYSTEM_SKILL_KEYS)
+        if eco_keys:
+            warnings.append(
+                f"{sfile}: ecosystem frontmatter key(s) {eco_keys} outside core 6-key floor"
             )
         name = fm.get("name", "")
         desc = fm.get("description", "")
@@ -221,6 +230,25 @@ def check_skills(root: Path) -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
+def is_external_skills_lock(data: dict[str, Any]) -> bool:
+    """Return True if a skills-lock.json matches an external tool lockfile (e.g. npx skills)."""
+    skills_obj = data.get("skills")
+    if not isinstance(skills_obj, dict) or not skills_obj:
+        return False
+    entries = [v for v in skills_obj.values() if isinstance(v, dict)]
+    if not entries:
+        return False
+    has_batten_fields = any(
+        any(k in entry for k in ("commit", "capabilities", "sha256", "path"))
+        for entry in entries
+    )
+    has_external_fields = any(
+        any(k in entry for k in ("computedHash", "skillPath", "sourceType"))
+        for entry in entries
+    )
+    return has_external_fields and not has_batten_fields
+
+
 def _resolve_policy_path(root: Path) -> Path:
     preferred = root / ".batten" / "skill-policy.json"
     if preferred.exists():
@@ -248,6 +276,13 @@ def check_skills_lock(root: Path) -> list[str]:
 
     if data.get("version") != 1 or not isinstance(data.get("skills"), dict):
         return [f"{lock_path.name}: must have version=1 and object 'skills'"]
+
+    if lock_path.name == "skills-lock.json" and is_external_skills_lock(data):
+        if discovered_dirs:
+            return [
+                "closed-inventory violation: found external skills-lock.json (npx skills format) and no .batten/skill-policy.json (run `batten lock`)."
+            ]
+        return []
 
     root_resolved = root.resolve()
     locked_paths: set[str] = set()
