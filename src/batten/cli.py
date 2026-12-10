@@ -29,7 +29,7 @@ from .mcp_server import serve_mcp_stdio
 from .pack import compile_skill_pack
 from .readiness import format_status_terminal, inspect_repo_status
 from .shed import analyze_shedding
-from .skills import generate_skills_lock
+from .skills import build_skills_report, format_skills_report_terminal, generate_skills_lock
 from .verify import evaluate_verdict_gate, init_handoff, run_check_suite, run_silent, validate_handoff
 from .worktree import acquire_lease, list_leases, release_lease
 
@@ -348,12 +348,28 @@ def cmd_intent(args: argparse.Namespace) -> int:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
+    out_fmt = getattr(args, "output_format", "text")
+    as_json = getattr(args, "json", False)
+    if as_json and out_fmt != "text":
+        print("✗ --json cannot be combined with --output-format", file=sys.stderr)
+        return 2
     root = Path(args.root).resolve()
     result = run_check_suite(root, diff_ref=args.diff, verify_invariants=args.verify_invariants)
     errors: list[str] = result["errors"]
     notes: list[str] = result["notes"]
 
-    out_fmt = getattr(args, "output_format", "text")
+    if as_json:
+        payload = {
+            "ok": len(errors) == 0,
+            "error_count": len(errors),
+            "note_count": len(notes),
+            "errors": errors,
+            "notes": notes,
+            "verifiers_run": result.get("verifiers_run", 0),
+        }
+        print(json.dumps(payload, indent=2))
+        return 1 if errors else 0
+
     if out_fmt == "github":
         for n in notes:
             print(f"::warning::{_escape_github_data(n)}")
@@ -372,14 +388,30 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
+    out_fmt = getattr(args, "output_format", "text")
+    as_json = getattr(args, "json", False)
+    selected = sum([bool(args.sarif), bool(as_json), out_fmt != "text"])
+    if selected > 1:
+        print("✗ --json, --sarif, and --output-format github are mutually exclusive", file=sys.stderr)
+        return 2
     root = Path(args.root).resolve()
     detailed = audit_repo_detailed(root)
     errors = [f for f in detailed if f.get("severity", "error") == "error"]
     warnings = [f for f in detailed if f.get("severity") == "warning"]
+    if as_json:
+        payload = {
+            "ok": len(errors) == 0,
+            "error_count": len(errors),
+            "warning_count": len(warnings),
+            "findings": detailed,
+            "errors": errors,
+            "warnings": warnings,
+        }
+        print(json.dumps(payload, indent=2))
+        return 1 if errors else 0
     if args.sarif:
         print(format_audit_sarif(detailed, version=__version__))
         return 1 if errors else 0
-    out_fmt = getattr(args, "output_format", "text")
     if out_fmt == "github":
         for w in warnings:
             wf = _escape_github_property(str(w.get("file", "")))
@@ -398,6 +430,18 @@ def cmd_audit(args: argparse.Namespace) -> int:
         return 1
     print("✓ batten security audit passed")
     return 0
+
+
+def cmd_skills(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    if args.skills_cmd == "report":
+        report = build_skills_report(root)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_skills_report_terminal(report))
+        return 1 if (report.get("config_errors") or report.get("policy_errors")) else 0
+    return 1
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -682,13 +726,21 @@ def main() -> int:
     p_chk = sub.add_parser("check", help="Run all deterministic Batten checks (invariants, closed skill inventory, AGENTS.md, LLP, DESIGN.md)")
     p_chk.add_argument("--diff", default=None, help="Git base ref for tests-not-weakened diff check")
     p_chk.add_argument("--verify-invariants", action="store_true", help="Execute bound verify: tests/commands for active invariants")
+    p_chk.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_chk.add_argument("--output-format", choices=["text", "github"], default="text", help="Output format (text or GitHub Actions annotations)")
     p_chk.set_defaults(func=cmd_check)
 
     p_aud = sub.add_parser("audit", help="Scan skills, hooks, and context/invariants for security risks (SARIF 2.1.0 & GitHub annotations)")
     p_aud.add_argument("--sarif", action="store_true", help="Emit SARIF 2.1.0 JSON for GitHub Code Scanning")
+    p_aud.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_aud.add_argument("--output-format", choices=["text", "github"], default="text", help="Output format (text or GitHub Actions annotations)")
     p_aud.set_defaults(func=cmd_audit)
+
+    p_sk = sub.add_parser("skills", help="Inspect discovered skills, budgets, git tracking, and lock status")
+    sk_sub = p_sk.add_subparsers(dest="skills_cmd", required=True)
+    p_skr = sk_sub.add_parser("report", help="Show read-only inventory of discovered skills and budget usage")
+    p_skr.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_skr.set_defaults(func=cmd_skills)
 
     p_st = sub.add_parser("status", aliases=["score"], help="Descriptive inventory of repository governance artifacts")
     p_st.add_argument("--json", action="store_true")

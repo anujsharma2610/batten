@@ -2,6 +2,22 @@
 
 All notable changes to Batten are documented in this file.
 
+## [1.3.0] - 2026-12-12
+
+Hardened CI diff verification, exposed `BATTEN_CHANGESET_FILE` to bound verifiers, accelerated invariant discovery on large repos, added `.batten/config.json` budget overrides, `batten skills report`, and standardized `--json` output.
+
+### Added
+- **Diff changeset contract (`BATTEN_CHANGESET_FILE` & `BATTEN_BASE_REF`):** Bound invariant verifiers now receive a temporary versioned JSON manifest (`schema_version`, `mode`, `base_ref`, `base_sha`, `merge_base_sha`, `head_sha`, `added`, `modified`, `deleted`, `renamed`, `all_changed`) cleaned up automatically after execution, enabling diff-scoped migration and contract checks without ad-hoc git plumbing.
+- **Lean budget configuration (`.batten/config.json`):** Repositories can explicitly raise or lower `max_active_skills` (default `25`) and `max_skill_meta_chars` (default `8000`) with strict schema validation (rejecting unknown keys, booleans, and non-positive integers).
+- **Read-only skill inventory (`batten skills report [--json]`):** Shares the exact discovery model of `check`/`lock`/`pack` to report per-skill metadata size, Git tracked vs. untracked state, external `skills-lock.json` matches, and Batten lock status.
+- **Standardized `--json` output:** Added `--json` to `batten check` and `batten audit` (emitting one valid JSON object to stdout on both pass and fail while preserving exit codes, and rejecting mutually exclusive format flags with exit code `2`).
+- **CI & rollout guide:** Added `docs/guides/ci-and-rollout.md` covering required-check rollout, `BATTEN_CHANGESET_FILE` usage, and skill onboarding.
+
+### Changed
+- **Fail-closed `--diff` resolution:** Disconnected histories (no common merge base with `HEAD`) and failed `git diff` calls now fail closed instead of silently returning zero changes, and `merge_base..HEAD` is unified across `check_tests_not_weakened` and invariant verifier selection.
+- **Git fast-path discovery (~5–6× faster on large repos):** `check_invariants()` now builds the working-tree file set via `git ls-files -z --cached --others --exclude-standard` with memoized symlink/nested-corpus filtering and `git grep -Ilz --fixed-strings "@batten"` candidate nomination (preserving untracked files and falling back to pruned `os.walk` outside Git).
+- **Single-pass invariant loading & hardened serial verifiers:** `run_check_suite()` loads invariants once per run and normalizes `subprocess.TimeoutExpired` / `OSError` verifier failures cleanly.
+
 ## [1.2.1] - 2026-12-11
 
 Real-world dogfooding fixes for third-party skill ecosystems (`npx skills`, Expo, Claude Code) and binary asset scanning.

@@ -17,17 +17,22 @@ Compiles `AGENTS.src.md` → `AGENTS.md` (stripping non-fenced HTML comments) an
 
 Refuses to overwrite hand-authored hook files or wholly hand-authored `"hooks"` tables. Removes only Batten-owned entries when `hooks.yaml` is emptied or deleted.
 
-### `batten check [--verify-invariants] [--diff <ref>] [--output-format text|github]`
+### `batten check [--verify-invariants] [--diff <ref>] [--json] [--output-format text|github]`
 Runs all deterministic checks in static-first order:
 1. `AGENTS.md` sync & size budget
-2. Strict 6-key `SKILL.md` validation and metadata budget
+2. Strict 6-key `SKILL.md` validation and metadata budget (configurable via `.batten/config.json`)
 3. Closed-inventory `.batten/skill-policy.json` SHA-256 verification
 4. Executable invariants (`batten/invariants/`), `superseded_by` cycles, per-glob rotted-scope detection, `@batten` anchors, and bound verify symbol existence
 5. Optional `DESIGN.md` and `llp/` checks if present
-6. `--diff <ref>` validation and tests-not-weakened check
-7. `--verify-invariants`: executes bound `verify:` tests/commands only if static checks passed (fails closed on skipped or `@unittest.expectedFailure` tests and non-executable plain-file bindings)
+6. `--diff <ref>` fail-closed merge-base validation and tests-not-weakened check
+7. `--verify-invariants`: executes bound `verify:` tests/commands serially with `BATTEN_CHANGESET_FILE` and `BATTEN_BASE_REF` only if static checks passed (fails closed on skipped or `@unittest.expectedFailure` tests and non-executable plain-file bindings)
 
-### `batten audit [--sarif] [--output-format text|github]`
+`--json` and `--output-format github` are mutually exclusive (exit code `2` if combined).
+
+### `batten skills report [--json]`
+Read-only inventory of all discovered skills (`skills/`, `.agents/skills/`, `src/skills/`) showing per-skill metadata size, Git tracked vs. untracked status, external `skills-lock.json` match, and Batten lock status against configured budgets.
+
+### `batten audit [--sarif] [--json] [--output-format text|github]`
 Scans skills, `hooks.yaml`, `.claude/settings.json`, `.claude/settings.local.json`, `.gemini/settings.json`, `.codex/hooks.json`, `.cursor/hooks.json`, `lefthook.yml`, `scripts/hooks/`, `AGENTS*.md`, and `batten/invariants/**/*.md` for:
 - `BATTEN-SEC-001`: remote pipe-to-shell (`curl ... | bash`)
 - `BATTEN-SEC-002`: sensitive credential path access (`~/.ssh`, `.aws/credentials`, `.env`)
@@ -69,6 +74,17 @@ Builds a byte-reproducible, single-file Python 3 executable of Batten.
 Governance inventory, model-upgrade rule shedding, atomic (`O_CREAT|O_EXCL`) worktree resource leases, success-is-silent command wrapper, evaluator circuit breaker, and handoff validator.
 
 ## File Formats
+
+### Repository Config (`.batten/config.json`)
+
+Optional numeric budget overrides (unknown keys, booleans, and non-positive integers are rejected):
+
+```json
+{
+  "max_active_skills": 25,
+  "max_skill_meta_chars": 8000
+}
+```
 
 ### Invariant (`batten/invariants/<domain>/<slug>.md`)
 
