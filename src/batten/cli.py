@@ -355,6 +355,8 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     out_fmt = getattr(args, "output_format", "text")
     if out_fmt == "github":
+        for n in notes:
+            print(f"::warning::{_escape_github_data(n)}")
         for e in errors:
             print(f"::error::{_escape_github_data(e)}")
         return 1 if errors else 0

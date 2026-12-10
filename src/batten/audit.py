@@ -7,37 +7,75 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from .skills import discover_skill_dirs, is_external_skills_lock, parse_skill_frontmatter
+from .skills import discover_skill_dirs, load_skill_policy, parse_skill_frontmatter
 
-BINARY_MAGIC_PREFIXES: dict[str, tuple[bytes, ...]] = {
-    ".png": (b"\x89PNG\r\n\x1a\n",),
-    ".jpg": (b"\xff\xd8\xff",),
-    ".jpeg": (b"\xff\xd8\xff",),
-    ".gif": (b"GIF87a", b"GIF89a"),
-    ".ico": (b"\x00\x00\x01\x00",),
-    ".bmp": (b"BM",),
+EXECUTABLE_DIR_NAMES = {"scripts", "bin", "tools", "hooks"}
+NON_PROSE_DIR_NAMES = {"scripts", "bin", "tools", "hooks", "resources", "lib"}
+DOUBLE_EXT_SCRIPT_SUFFIXES = {".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".ps1", ".bat", ".cmd"}
+UNINSPECTED_CONTAINER_MAGIC: dict[str, tuple[bytes, ...]] = {
     ".pdf": (b"%PDF-",),
     ".zip": (b"PK\x03\x04", b"PK\x05\x06"),
     ".gz": (b"\x1f\x8b",),
-    ".woff": (b"wOFF",),
-    ".woff2": (b"wOF2",),
     ".wasm": (b"\x00asm",),
 }
-BINARY_NUL_EXTENSIONS = {".tar", ".ttf", ".otf", ".mp3", ".mp4", ".mov"}
 DOC_PROSE_EXTENSIONS = {".md", ".markdown", ".txt", ".csv", ".rst"}
 HIGH_RISK_CRED_PATH_RE = re.compile(r"(~/.ssh|/\.ssh/|\.aws/credentials)")
+ACTIONABLE_CRED_RE = re.compile(
+    r"\b(cat|head|tail|less|more|grep|sed|awk|curl|wget|fetch|printenv|source|cp|scp|nc|base64|readfile|open|process\.env|os\.environ)\b"
+    r"|\becho\s+\$|\bexport\s+|--data|-d\s+@|\|\s*(ba)?sh",
+    re.IGNORECASE,
+)
 
 
-def _is_verified_binary_asset(suffix: str, raw_bytes: bytes) -> bool:
-    """Return True only when both extension and magic header/NUL bytes confirm a real binary asset."""
-    prefixes = BINARY_MAGIC_PREFIXES.get(suffix)
-    if prefixes is not None:
-        return any(raw_bytes.startswith(p) for p in prefixes)
+def _classify_binary_asset(fp: Path, raw_bytes: bytes) -> str | None:
+    """Return 'passive_media', 'uninspected_container', or None (must scan as text)."""
+    suffixes = [s.lower() for s in fp.suffixes]
+    if not suffixes:
+        return None
+    suffix = suffixes[-1]
+    if len(suffixes) >= 2 and suffixes[-2] in DOUBLE_EXT_SCRIPT_SUFFIXES:
+        return None
+    if suffix == ".png":
+        if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n") and b"IEND" in raw_bytes[-16:]:
+            return "passive_media"
+        return None
+    if suffix in (".jpg", ".jpeg"):
+        if raw_bytes.startswith(b"\xff\xd8\xff") and raw_bytes.rstrip().endswith(b"\xff\xd9"):
+            return "passive_media"
+        return None
+    if suffix == ".gif":
+        if raw_bytes.startswith((b"GIF87a", b"GIF89a")) and raw_bytes.endswith(b";"):
+            return "passive_media"
+        return None
     if suffix == ".webp":
-        return raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP"
-    if suffix in BINARY_NUL_EXTENSIONS:
-        return b"\x00" in raw_bytes[:8192]
-    return False
+        if len(raw_bytes) >= 12 and raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP":
+            expected_len = int.from_bytes(raw_bytes[4:8], "little") + 8
+            if len(raw_bytes) == expected_len:
+                return "passive_media"
+        return None
+    if suffix == ".ico" and raw_bytes.startswith(b"\x00\x00\x01\x00"):
+        return "passive_media"
+    if suffix == ".bmp" and len(raw_bytes) >= 6 and raw_bytes.startswith(b"BM"):
+        if len(raw_bytes) == int.from_bytes(raw_bytes[2:6], "little"):
+            return "passive_media"
+        return None
+    if suffix == ".woff" and raw_bytes.startswith(b"wOFF"):
+        return "passive_media"
+    if suffix == ".woff2" and raw_bytes.startswith(b"wOF2"):
+        return "passive_media"
+    if suffix in (".ttf", ".otf") and raw_bytes.startswith((b"\x00\x01\x00\x00", b"OTTO", b"true")):
+        return "passive_media"
+    if suffix == ".mp3" and raw_bytes.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")):
+        return "passive_media"
+    if suffix in (".mp4", ".mov") and len(raw_bytes) >= 8 and raw_bytes[4:8] == b"ftyp":
+        return "passive_media"
+    if suffix == ".tar" and len(raw_bytes) >= 265 and raw_bytes[257:263] in (b"ustar\x00", b"ustar "):
+        return "uninspected_container"
+    container_prefixes = UNINSPECTED_CONTAINER_MAGIC.get(suffix)
+    if container_prefixes is not None and any(raw_bytes.startswith(p) for p in container_prefixes):
+        return "uninspected_container"
+    return None
+
 
 SENSITIVE_PATTERNS = [
     ("BATTEN-SEC-001", re.compile(r"curl\s+[^|\n]+\|\s*(ba)?sh", re.IGNORECASE), "remote pipe-to-shell execution"),
@@ -57,13 +95,20 @@ RULE_DESCRIPTIONS = {
     "BATTEN-SEC-007": "Bundled scripts/ present without explicit allowed-tools scope.",
     "BATTEN-SEC-008": "Undeclared shell capability relative to skill policy.",
     "BATTEN-SEC-009": "Markdown file exceeds 1 MB cap (possible scanner-evasion padding).",
-    "BATTEN-LOCK-001": "Skill policy JSON is unreadable.",
+    "BATTEN-SEC-010": "Opaque binary or container asset forbidden inside executable directory.",
+    "BATTEN-AUDIT-UNINSPECTED": "Opaque archive, PDF, or WASM asset cannot be statically inspected.",
+    "BATTEN-LOCK-001": "Skill policy JSON is unreadable or malformed.",
     "BATTEN-SKILL-COLLISION": "Co-installed skills have overlapping trigger descriptions.",
+}
+RULE_DEFAULT_LEVELS = {
+    "BATTEN-AUDIT-UNINSPECTED": "warning",
+    "BATTEN-SKILL-COLLISION": "warning",
 }
 
 
 def _scan_text_file(root: Path, fp: Path, findings: list[dict[str, Any]]) -> None:
     rel = fp.relative_to(root).as_posix()
+    rel_parts = set(Path(rel).parts[:-1])
     suffix = fp.suffix.lower()
     if suffix == ".md" and fp.stat().st_size > 1_000_000:
         findings.append(
@@ -80,20 +125,47 @@ def _scan_text_file(root: Path, fp: Path, findings: list[dict[str, Any]]) -> Non
         raw_bytes = fp.read_bytes()
     except OSError:
         return
-    if _is_verified_binary_asset(suffix, raw_bytes):
+    asset_kind = _classify_binary_asset(fp, raw_bytes)
+    if asset_kind is not None:
+        if rel_parts & EXECUTABLE_DIR_NAMES:
+            findings.append(
+                {
+                    "rule_id": "BATTEN-SEC-010",
+                    "severity": "error",
+                    "file": rel,
+                    "line": 1,
+                    "message": f"SECURITY {rel}:1: opaque binary asset forbidden in executable directory",
+                }
+            )
+            return
+        if asset_kind == "uninspected_container":
+            findings.append(
+                {
+                    "rule_id": "BATTEN-AUDIT-UNINSPECTED",
+                    "severity": "warning",
+                    "file": rel,
+                    "line": 1,
+                    "message": f"WARNING {rel}:1: opaque archive/PDF/WASM asset is not statically inspected",
+                }
+            )
+            return
         return
     raw_text = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
     lines = raw_text.splitlines()
-    is_doc_prose = suffix in DOC_PROSE_EXTENSIONS and "scripts" not in Path(rel).parts
+    is_passive_doc = suffix in DOC_PROSE_EXTENSIONS and not (rel_parts & NON_PROSE_DIR_NAMES)
     raw_matched_rules: set[str] = set()
     for idx, line in enumerate(lines, 1):
         for rule_id, pat, reason in SENSITIVE_PATTERNS:
             if pat.search(line):
                 severity = "error"
                 prefix = "SECURITY"
-                if is_doc_prose and (
-                    (rule_id == "BATTEN-SEC-002" and not HIGH_RISK_CRED_PATH_RE.search(line))
-                    or rule_id == "BATTEN-SEC-003"
+                if (
+                    is_passive_doc
+                    and not ACTIONABLE_CRED_RE.search(line)
+                    and (
+                        (rule_id == "BATTEN-SEC-002" and not HIGH_RISK_CRED_PATH_RE.search(line))
+                        or rule_id == "BATTEN-SEC-003"
+                    )
                 ):
                     severity = "warning"
                     prefix = "WARNING"
@@ -151,26 +223,23 @@ def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
     """Return structured security errors and advisory warnings across skills AND hooks."""
     findings: list[dict[str, Any]] = []
     lock_caps: dict[str, dict] = {}
-    policy_path = root / ".batten" / "skill-policy.json"
-    if not policy_path.exists():
-        policy_path = root / "skills-lock.json"
-    if policy_path.exists():
-        try:
-            lock_data = json.loads(policy_path.read_text(encoding="utf-8"))
-            if not (policy_path.name == "skills-lock.json" and is_external_skills_lock(lock_data)):
-                for name, entry in lock_data.get("skills", {}).items():
-                    if isinstance(entry, dict):
-                        lock_caps[name] = entry.get("capabilities", {})
-        except json.JSONDecodeError:
+    policy_path, lock_data, lock_kind, lock_errs = load_skill_policy(root)
+    if lock_errs and policy_path is not None:
+        for err_msg in lock_errs:
             findings.append(
                 {
                     "rule_id": "BATTEN-LOCK-001",
                     "severity": "error",
                     "file": policy_path.relative_to(root).as_posix(),
                     "line": 1,
-                    "message": f"{policy_path.name}: unreadable JSON during security audit",
+                    "message": f"SECURITY {err_msg}",
                 }
             )
+    elif lock_kind == "batten" and lock_data is not None:
+        for name, entry in lock_data.get("skills", {}).items():
+            caps = entry.get("capabilities")
+            if isinstance(caps, dict):
+                lock_caps[name] = caps
 
     # 1. Scan all skill trees
     for sdir in discover_skill_dirs(root):
@@ -365,7 +434,7 @@ def format_audit_sarif(findings: list[dict[str, Any]], version: str = "1.0.0") -
             used_rules[rid] = {
                 "id": rid,
                 "shortDescription": {"text": RULE_DESCRIPTIONS.get(rid, rid)},
-                "defaultConfiguration": {"level": sev},
+                "defaultConfiguration": {"level": RULE_DEFAULT_LEVELS.get(rid, "error")},
             }
         uri = quote(Path(f["file"]).as_posix(), safe="/")
         results.append(

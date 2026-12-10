@@ -45,24 +45,38 @@ def parse_skill_frontmatter(skill_md: Path) -> tuple[dict[str, Any] | None, list
     fm: dict[str, Any] = {}
     errors: list[str] = []
     block_key: str | None = None
-    block_mode: str | None = None  # "folded" | "literal" | "map"
+    block_mode: str | None = None  # "folded" | "literal" | "plain" | "map"
     block_lines: list[str] = []
 
     def flush_block() -> None:
         nonlocal block_key, block_mode, block_lines
-        if block_key is not None and block_mode in ("folded", "literal"):
-            sep = " " if block_mode == "folded" else "\n"
-            fm[block_key] = sep.join(ln.strip() if block_mode == "folded" else ln for ln in block_lines).strip()
+        if block_key is not None and block_mode in ("folded", "literal", "plain"):
+            sep = "\n" if block_mode == "literal" else " "
+            val = sep.join(ln.strip() if block_mode != "literal" else ln for ln in block_lines).strip()
+            if block_mode == "plain" and len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            fm[block_key] = val
         block_key = None
         block_mode = None
         block_lines = []
 
     for raw in lines[1:end_idx]:
         if block_key is not None and (raw.startswith((" ", "\t")) or not raw.strip()):
+            stripped = raw.strip()
             if block_mode == "map":
-                if raw.strip() and not raw.lstrip().startswith("#") and ":" in raw:
-                    mk, mv = raw.strip().split(":", 1)
+                if stripped and not stripped.startswith("#") and ":" in raw:
+                    mk, mv = stripped.split(":", 1)
                     fm.setdefault(block_key, {})[mk.strip()] = mv.strip().strip("\"'")
+            elif block_mode == "plain":
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped == "-" or stripped.startswith("- "):
+                    errors.append(f"{skill_md}: YAML list not supported for scalar key '{block_key}'")
+                    continue
+                if re.match(r"^[A-Za-z0-9_-]+:\s*(?:\S.*)?$", stripped):
+                    errors.append(f"{skill_md}: nested YAML map not supported for scalar key '{block_key}'")
+                    continue
+                block_lines.append(stripped)
             else:
                 block_lines.append(raw.lstrip() if block_mode == "folded" else raw.lstrip(" \t"))
             continue
@@ -90,7 +104,7 @@ def parse_skill_frontmatter(skill_md: Path) -> tuple[dict[str, Any] | None, list
                 block_key, block_mode, block_lines = k, "map", []
                 fm[k] = {}
             else:
-                block_key, block_mode, block_lines = k, "folded", []
+                block_key, block_mode, block_lines = k, "plain", []
                 fm[k] = ""
         else:
             fm[k] = v.strip("\"'")
@@ -237,13 +251,15 @@ def check_skills(root: Path) -> tuple[list[str], list[str]]:
 
 
 def is_external_skills_lock(data: dict[str, Any]) -> bool:
-    """Return True if a skills-lock.json matches an external tool lockfile (e.g. npx skills)."""
+    """Return True if a validated skills-lock.json matches an external tool lockfile (e.g. npx skills)."""
+    if not isinstance(data, dict):
+        return False
     skills_obj = data.get("skills")
     if not isinstance(skills_obj, dict) or not skills_obj:
         return False
-    entries = [v for v in skills_obj.values() if isinstance(v, dict)]
-    if not entries:
+    if not all(isinstance(v, dict) for v in skills_obj.values()):
         return False
+    entries = list(skills_obj.values())
     has_batten_fields = any(
         any(k in entry for k in ("commit", "capabilities", "sha256", "path"))
         for entry in entries
@@ -262,33 +278,46 @@ def _resolve_policy_path(root: Path) -> Path:
     return root / "skills-lock.json"
 
 
+def load_skill_policy(root: Path) -> tuple[Path | None, dict[str, Any] | None, str | None, list[str]]:
+    """Typed lockfile loader shared by check, doctor, and audit. Returns (path, data, kind, errors)."""
+    lock_path = _resolve_policy_path(root)
+    if not lock_path.exists():
+        return None, None, None, []
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return lock_path, None, None, [f"{lock_path.name}: invalid JSON ({exc})"]
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("skills"), dict):
+        return lock_path, None, None, [f"{lock_path.name}: must be a JSON object with version=1 and object 'skills'"]
+    bad_entries = [name for name, entry in data["skills"].items() if not isinstance(entry, dict)]
+    if bad_entries:
+        return lock_path, None, None, [f"{lock_path.name}[{name}]: skill entry must be a JSON object" for name in sorted(bad_entries)]
+    kind = "external" if (lock_path.name == "skills-lock.json" and is_external_skills_lock(data)) else "batten"
+    return lock_path, data, kind, []
+
+
 # @batten skills.closed-inventory
 def check_skills_lock(root: Path) -> list[str]:
     """Closed-inventory skill policy check: every discovered skill MUST have a valid, contained, hash-verified entry."""
     discovered_dirs = [d for d in discover_skill_dirs(root) if not d.is_symlink() and (d / "SKILL.md").exists()]
-    lock_path = _resolve_policy_path(root)
-    if not lock_path.exists():
+    lock_path, data, kind, load_errs = load_skill_policy(root)
+    if load_errs:
+        return load_errs
+    if lock_path is None or data is None:
         if discovered_dirs:
             return [
                 f"closed-inventory violation: {len(discovered_dirs)} skill(s) installed but neither .batten/skill-policy.json nor skills-lock.json exists (run `batten lock`)."
             ]
         return []
 
-    errors: list[str] = []
-    try:
-        data = json.loads(lock_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        return [f"{lock_path.name}: invalid JSON ({exc})"]
-
-    if data.get("version") != 1 or not isinstance(data.get("skills"), dict):
-        return [f"{lock_path.name}: must have version=1 and object 'skills'"]
-
-    if lock_path.name == "skills-lock.json" and is_external_skills_lock(data):
+    if kind == "external":
         if discovered_dirs:
             return [
                 "closed-inventory violation: found external skills-lock.json (npx skills format) and no .batten/skill-policy.json (run `batten lock`)."
             ]
         return []
+
+    errors: list[str] = []
 
     root_resolved = root.resolve()
     locked_paths: set[str] = set()

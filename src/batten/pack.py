@@ -10,7 +10,7 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
-from .skills import SKILL_NAME_RE, compute_dir_sha256, discover_skill_dirs, has_symlink_ancestor, parse_skill_frontmatter
+from .skills import SKILL_NAME_RE, check_skills, compute_dir_sha256, discover_skill_dirs, has_symlink_ancestor, parse_skill_frontmatter
 
 VALID_MCP_TRANSPORTS = {"stdio", "streamable-http", "sse"}
 
@@ -94,7 +94,10 @@ def compile_skill_pack(root: Path, out_dir: Path) -> list[str]:
 
     out_resolved = out_dir.resolve()
 
-    # Pass 1 (read-only): validate every skill and ensure zero source/destination overlap before any writes or deletions
+    # Pass 1 (read-only): run shared skill manifest validator and verify zero source/destination overlap before writes
+    skill_errs, _ = check_skills(root)
+    if skill_errs:
+        raise ValueError(f"skill validation failed before packing: {'; '.join(skill_errs)}")
     validated_skills: list[tuple[Path, str, dict[str, Any], Path, Path]] = []
     seen_skill_names: set[str] = set()
     for child in discover_skill_dirs(root):

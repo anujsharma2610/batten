@@ -68,7 +68,13 @@ runs:
         if [ "$BATTEN_VERIFY_INVARIANTS" = "true" ]; then
           CHECK_ARGS+=(--verify-invariants)
         fi
-        "$PYTHON_BIN" "${{ github.action_path }}/bin/batten" "${CHECK_ARGS[@]}"
+        CHECK_RC=0
+        "$PYTHON_BIN" "${{ github.action_path }}/bin/batten" "${CHECK_ARGS[@]}" || CHECK_RC=$?
+        AUDIT_RC=0
         if [ "$BATTEN_RUN_AUDIT" = "true" ]; then
-          "$PYTHON_BIN" "${{ github.action_path }}/bin/batten" audit --output-format "$BATTEN_OUTPUT_FORMAT"
+          "$PYTHON_BIN" "${{ github.action_path }}/bin/batten" audit --output-format "$BATTEN_OUTPUT_FORMAT" || AUDIT_RC=$?
         fi
+        if [ "$CHECK_RC" -ne 0 ]; then
+          exit "$CHECK_RC"
+        fi
+        exit "$AUDIT_RC"

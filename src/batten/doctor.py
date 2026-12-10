@@ -11,7 +11,7 @@ from typing import Any
 from .context import check_context
 from .hooks import parse_simple_hooks_yaml
 from .intent import check_invariants
-from .skills import check_skills_lock
+from .skills import check_skills, check_skills_lock
 from .worktree import list_leases
 
 TARGET_EXPECTED_FILES = {
@@ -159,9 +159,13 @@ def run_doctor(root: Path) -> dict[str, Any]:
         count = len(list(inv_dir.rglob("*.md"))) if inv_dir.is_dir() else 0
         add("invariants", "ok", f"{count} invariant contract(s) valid")
 
+    skill_errs, skill_warns = check_skills(root)
     lock_errs = check_skills_lock(root)
-    if lock_errs:
-        add("skill_policy", "error", "; ".join(lock_errs))
+    all_skill_errs = skill_errs + lock_errs
+    if all_skill_errs:
+        add("skill_policy", "error", "; ".join(all_skill_errs))
+    elif skill_warns:
+        add("skill_policy", "warn", "; ".join(skill_warns))
     else:
         add("skill_policy", "ok", "skill policy lockfile valid")
 
