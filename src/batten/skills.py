@@ -30,7 +30,10 @@ MAX_SKILL_META_CHARS = 8_000
 
 def parse_skill_frontmatter(skill_md: Path) -> tuple[dict[str, Any] | None, list[str]]:
     """Parse SKILL.md YAML frontmatter supporting folded/literal block scalars and duplicate-key rejection."""
-    text = skill_md.read_text(encoding="utf-8")
+    try:
+        text = skill_md.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, [f"{skill_md}: unreadable or invalid UTF-8 ({exc})"]
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return None, [f"{skill_md}: '---' must appear on line 1 (Gemini CLI requirement)"]
@@ -73,6 +76,9 @@ def parse_skill_frontmatter(skill_md: Path) -> tuple[dict[str, Any] | None, list
                 if stripped == "-" or stripped.startswith("- "):
                     errors.append(f"{skill_md}: YAML list not supported for scalar key '{block_key}'")
                     continue
+                if not block_lines and stripped.startswith(("[", "{")):
+                    errors.append(f"{skill_md}: YAML flow collection not supported for scalar key '{block_key}'")
+                    continue
                 if re.match(r"^[A-Za-z0-9_-]+:\s*(?:\S.*)?$", stripped):
                     errors.append(f"{skill_md}: nested YAML map not supported for scalar key '{block_key}'")
                     continue
@@ -107,7 +113,12 @@ def parse_skill_frontmatter(skill_md: Path) -> tuple[dict[str, Any] | None, list
                 block_key, block_mode, block_lines = k, "plain", []
                 fm[k] = ""
         else:
-            fm[k] = v.strip("\"'")
+            if k != "metadata" and v.startswith(("[", "{")):
+                errors.append(f"{skill_md}: YAML flow collection not supported for scalar key '{k}'")
+                continue
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                v = v[1:-1]
+            fm[k] = v
 
     flush_block()
     return fm, errors
@@ -285,8 +296,8 @@ def load_skill_policy(root: Path) -> tuple[Path | None, dict[str, Any] | None, s
         return None, None, None, []
     try:
         data = json.loads(lock_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return lock_path, None, None, [f"{lock_path.name}: invalid JSON ({exc})"]
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return lock_path, None, None, [f"{lock_path.name}: invalid UTF-8 or JSON ({exc})"]
     if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("skills"), dict):
         return lock_path, None, None, [f"{lock_path.name}: must be a JSON object with version=1 and object 'skills'"]
     bad_entries = [name for name, entry in data["skills"].items() if not isinstance(entry, dict)]

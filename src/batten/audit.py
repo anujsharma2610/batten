@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import zlib
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -12,6 +13,11 @@ from .skills import discover_skill_dirs, load_skill_policy, parse_skill_frontmat
 EXECUTABLE_DIR_NAMES = {"scripts", "bin", "tools", "hooks"}
 NON_PROSE_DIR_NAMES = {"scripts", "bin", "tools", "hooks", "resources", "lib"}
 DOUBLE_EXT_SCRIPT_SUFFIXES = {".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".ps1", ".bat", ".cmd"}
+BINARY_MEDIA_AND_CONTAINER_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
+    ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".mov",
+    ".pdf", ".zip", ".gz", ".tar", ".wasm",
+}
 UNINSPECTED_CONTAINER_MAGIC: dict[str, tuple[bytes, ...]] = {
     ".pdf": (b"%PDF-",),
     ".zip": (b"PK\x03\x04", b"PK\x05\x06"),
@@ -28,57 +34,179 @@ ACTIONABLE_CRED_RE = re.compile(
 
 
 def _is_strict_png(raw_bytes: bytes) -> bool:
-    """Validate PNG signature and exact chunk stream terminating at IEND with zero trailing bytes."""
+    """Validate PNG signature, leading IHDR, chunk CRCs, and exact IEND termination with zero trailing bytes."""
     if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         return False
     pos = 8
     n = len(raw_bytes)
+    chunk_index = 0
     while pos + 12 <= n:
         length = int.from_bytes(raw_bytes[pos : pos + 4], "big")
         chunk_type = raw_bytes[pos + 4 : pos + 8]
-        next_pos = pos + 12 + length
-        if next_pos > n:
+        data_end = pos + 8 + length
+        crc_end = data_end + 4
+        if crc_end > n:
+            return False
+        if chunk_index == 0 and (chunk_type != b"IHDR" or length != 13):
+            return False
+        expected_crc = int.from_bytes(raw_bytes[data_end:crc_end], "big")
+        actual_crc = zlib.crc32(raw_bytes[pos + 4 : data_end]) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
             return False
         if chunk_type == b"IEND":
-            return length == 0 and next_pos == n
-        pos = next_pos
+            return length == 0 and crc_end == n
+        pos = crc_end
+        chunk_index += 1
     return False
 
 
+def _is_strict_jpeg(raw_bytes: bytes) -> bool:
+    """Validate JPEG SOI, marker segments, and exact EOI (FF D9) termination with zero trailing bytes."""
+    n = len(raw_bytes)
+    if n < 4 or not raw_bytes.startswith(b"\xff\xd8") or not raw_bytes.endswith(b"\xff\xd9"):
+        return False
+    pos = 2
+    while pos < n:
+        if raw_bytes[pos] != 0xFF:
+            return False
+        while pos < n and raw_bytes[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            return False
+        marker = raw_bytes[pos]
+        pos += 1
+        if marker == 0xD9:  # EOI
+            return pos == n
+        if marker in (0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7):
+            continue
+        if pos + 2 > n:
+            return False
+        seg_len = int.from_bytes(raw_bytes[pos : pos + 2], "big")
+        if seg_len < 2 or pos + seg_len > n:
+            return False
+        pos += seg_len
+        if marker == 0xDA:  # SOS -> scan entropy-coded data until next non-stuffed/non-RST marker
+            while pos < n:
+                if raw_bytes[pos] == 0xFF:
+                    if pos + 1 >= n:
+                        return False
+                    nxt = raw_bytes[pos + 1]
+                    if nxt == 0x00 or (0xD0 <= nxt <= 0xD7):
+                        pos += 2
+                        continue
+                    if nxt == 0xFF:
+                        pos += 1
+                        continue
+                    break
+                pos += 1
+    return False
+
+
+def _is_strict_gif(raw_bytes: bytes) -> bool:
+    """Validate GIF87a/GIF89a block stream terminating at 0x3B trailer with zero trailing bytes."""
+    n = len(raw_bytes)
+    if n < 14 or not raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return False
+    pos = 13
+    packed = raw_bytes[10]
+    if packed & 0x80:
+        pos += 3 * (1 << ((packed & 0x07) + 1))
+    if pos >= n:
+        return False
+
+    def _skip_sub_blocks(p: int) -> int | None:
+        while p < n:
+            sz = raw_bytes[p]
+            p += 1
+            if sz == 0:
+                return p
+            p += sz
+            if p > n:
+                return None
+        return None
+
+    while pos < n:
+        intro = raw_bytes[pos]
+        pos += 1
+        if intro == 0x3B:  # Trailer
+            return pos == n
+        if intro == 0x2C:  # Image Descriptor
+            if pos + 9 > n:
+                return False
+            img_packed = raw_bytes[pos + 8]
+            pos += 9
+            if img_packed & 0x80:
+                pos += 3 * (1 << ((img_packed & 0x07) + 1))
+            if pos >= n:
+                return False
+            pos += 1  # LZW minimum code size
+            nxt = _skip_sub_blocks(pos)
+            if nxt is None:
+                return False
+            pos = nxt
+        elif intro == 0x21:  # Extension
+            if pos >= n:
+                return False
+            pos += 1  # Extension label
+            nxt = _skip_sub_blocks(pos)
+            if nxt is None:
+                return False
+            pos = nxt
+        else:
+            return False
+    return False
+
+
+def _is_strict_webp(raw_bytes: bytes) -> bool:
+    """Validate WebP RIFF container length matches exact EOF with zero trailing bytes."""
+    if len(raw_bytes) < 12 or not raw_bytes.startswith(b"RIFF") or raw_bytes[8:12] != b"WEBP":
+        return False
+    riff_size = int.from_bytes(raw_bytes[4:8], "little")
+    return riff_size >= 4 and (riff_size + 8) == len(raw_bytes)
+
+
 def _classify_binary_asset(fp: Path, raw_bytes: bytes) -> str | None:
-    """Return 'passive_media', 'uninspected_container', 'disguised_double_ext', 'malformed_png', or None."""
+    """Return 'passive_media', 'uninspected_container', 'disguised_double_ext', 'malformed_media', or None."""
     suffixes = [s.lower() for s in fp.suffixes]
     if not suffixes:
         return None
     suffix = suffixes[-1]
-    if len(suffixes) >= 2 and suffixes[-2] in DOUBLE_EXT_SCRIPT_SUFFIXES:
+    if (
+        len(suffixes) >= 2
+        and suffix in BINARY_MEDIA_AND_CONTAINER_EXTS
+        and any(s in DOUBLE_EXT_SCRIPT_SUFFIXES for s in suffixes[:-1])
+    ):
         return "disguised_double_ext"
     if suffix == ".png":
         if _is_strict_png(raw_bytes):
             return "passive_media"
         if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-            return "malformed_png"
+            return "malformed_media"
         return None
     if suffix in (".jpg", ".jpeg"):
-        if raw_bytes.startswith(b"\xff\xd8\xff") and raw_bytes.rstrip().endswith(b"\xff\xd9"):
+        if _is_strict_jpeg(raw_bytes):
             return "passive_media"
+        if raw_bytes.startswith(b"\xff\xd8"):
+            return "malformed_media"
         return None
     if suffix == ".gif":
-        if raw_bytes.startswith((b"GIF87a", b"GIF89a")) and raw_bytes.endswith(b";"):
+        if _is_strict_gif(raw_bytes):
             return "passive_media"
+        if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+            return "malformed_media"
         return None
     if suffix == ".webp":
+        if _is_strict_webp(raw_bytes):
+            return "passive_media"
         if len(raw_bytes) >= 12 and raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP":
-            expected_len = int.from_bytes(raw_bytes[4:8], "little") + 8
-            if len(raw_bytes) == expected_len:
-                return "passive_media"
+            return "malformed_media"
         return None
     if suffix == ".ico" and raw_bytes.startswith(b"\x00\x00\x01\x00"):
         return "passive_media"
     if suffix == ".bmp" and len(raw_bytes) >= 6 and raw_bytes.startswith(b"BM"):
         if len(raw_bytes) == int.from_bytes(raw_bytes[2:6], "little"):
             return "passive_media"
-        return None
+        return "malformed_media"
     if suffix == ".woff" and raw_bytes.startswith(b"wOFF"):
         return "passive_media"
     if suffix == ".woff2" and raw_bytes.startswith(b"wOF2"):
@@ -115,7 +243,7 @@ RULE_DESCRIPTIONS = {
     "BATTEN-SEC-007": "Bundled scripts/ present without explicit allowed-tools scope.",
     "BATTEN-SEC-008": "Undeclared shell capability relative to skill policy.",
     "BATTEN-SEC-009": "Markdown file exceeds 1 MB cap (possible scanner-evasion padding).",
-    "BATTEN-SEC-010": "Opaque binary or container asset forbidden inside executable directory.",
+    "BATTEN-SEC-010": "Opaque binary, malformed media, or disguised script asset forbidden.",
     "BATTEN-AUDIT-UNINSPECTED": "Opaque archive, PDF, or WASM asset cannot be statically inspected.",
     "BATTEN-LOCK-001": "Skill policy JSON is unreadable or malformed.",
     "BATTEN-SKILL-COLLISION": "Co-installed skills have overlapping trigger descriptions.",
@@ -157,14 +285,14 @@ def _scan_text_file(root: Path, fp: Path, findings: list[dict[str, Any]]) -> Non
             }
         )
         return
-    if asset_kind == "malformed_png":
+    if asset_kind == "malformed_media":
         findings.append(
             {
                 "rule_id": "BATTEN-SEC-010",
                 "severity": "error",
                 "file": rel,
                 "line": 1,
-                "message": f"SECURITY {rel}:1: malformed PNG or trailing data after IEND chunk",
+                "message": f"SECURITY {rel}:1: malformed media asset or trailing data after end-of-file marker",
             }
         )
         return

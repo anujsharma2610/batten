@@ -624,6 +624,7 @@ def main() -> int:
             except Exception:
                 pass
     parser = argparse.ArgumentParser(prog="batten", description=f"Batten v{__version__} zero-dependency CLI")
+    parser.add_argument("--version", "-V", action="version", version=f"batten {__version__}")
     parser.add_argument("--root", default=".", help="Repository root directory")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
