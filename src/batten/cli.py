@@ -564,6 +564,12 @@ def cmd_handoff(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(prog="batten", description=f"Batten v{__version__} zero-dependency CLI")
     parser.add_argument("--root", default=".", help="Repository root directory")
     sub = parser.add_subparsers(dest="cmd", required=True)

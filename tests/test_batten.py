@@ -318,6 +318,7 @@ class TestBattenV6(unittest.TestCase):
                 [sys.executable, str(BATTEN_BIN), "--root", tmp, "init"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
             )
             self.assertEqual(p_init.returncode, 0, p_init.stderr)
 
@@ -325,6 +326,7 @@ class TestBattenV6(unittest.TestCase):
                 [sys.executable, str(BATTEN_BIN), "--root", tmp, "run", "smoke", "--", sys.executable, "-c", "print('ok')"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
             )
             self.assertEqual(p_run.returncode, 0, p_run.stderr)
             self.assertEqual(p_run.stdout.strip(), "✓ smoke")
@@ -334,12 +336,14 @@ class TestBattenV6(unittest.TestCase):
                 [sys.executable, str(BATTEN_BIN), "--root", str(REPO_ROOT), "bundle", "--out", str(bundle_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
             )
             self.assertEqual(p_bnd.returncode, 0, p_bnd.stderr)
             p_chk = subprocess.run(
                 [sys.executable, str(bundle_path), "--root", str(REPO_ROOT), "check"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
             )
             self.assertEqual(p_chk.returncode, 0, p_chk.stderr)
             self.assertIn("batten check passed", p_chk.stdout)
@@ -1086,6 +1090,7 @@ class TestBattenV6(unittest.TestCase):
                 [sys.executable, str(batten_bin), "--root", str(root), "init", "--preset", "auto", "--all-harnesses"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
             )
             self.assertEqual(rc.returncode, 0, rc.stderr)
             self.assertTrue((root / ".github" / "copilot-instructions.md").exists())
