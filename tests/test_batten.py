@@ -1396,9 +1396,15 @@ class TestBattenV6(unittest.TestCase):
             hooks.compile_hooks(r2, r2)
             kiro_data = json.loads((r2 / ".kiro" / "hooks" / "batten.json").read_text(encoding="utf-8"))
             self.assertIn("execute_pwsh", kiro_data["hooks"][0]["matcher"])
-            for broken_payload in ('{"version":"v1","hooks":[{}]}', '{"version":"v1","hooks":[]}'):
+            for broken_payload in (
+                '{"version":"v1","hooks":[{}]}',
+                '{"version":"v1","hooks":[]}',
+                '{"version":"v1","hooks":[{"name":"something-else","trigger":"PostToolUse","action":{"type":"command","command":"git status"}}]}',
+                '{"version":"v1","hooks":[{"name":"demo","trigger":[],"action":{"type":"command","command":"git status"}}]}',
+            ):
                 (r2 / ".kiro" / "hooks" / "batten.json").write_text(broken_payload, encoding="utf-8")
-                self.assertFalse(doctor.run_doctor(r2)["ok"], f"doctor accepted {broken_payload}")
+                doc_res = doctor.run_doctor(r2)
+                self.assertFalse(doc_res["ok"], f"doctor accepted {broken_payload}")
 
         # MCP rejects jsonrpc != "2.0" and nonexistent diff ref in batten_context
         bad_ver = mcp_server.handle_mcp_request(REPO_ROOT, {"jsonrpc": "1.0", "id": 99, "method": "ping"})
