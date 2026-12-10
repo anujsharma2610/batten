@@ -529,19 +529,22 @@ def _git_changed_paths(root: Path, diff_ref: str | None) -> list[str]:
 
 
 def _format_failure_excerpt(stdout: str, stderr: str, max_lines: int = 10, max_chars: int = 800) -> str:
-    """Return a concise tail excerpt prioritizing stderr lines before stdout filler."""
-    err_lines = [ln.rstrip() for ln in (stderr or "").splitlines() if ln.strip()]
-    out_lines = [ln.rstrip() for ln in (stdout or "").splitlines() if ln.strip()]
-    selected = err_lines[-max_lines:]
-    remaining = max_lines - len(selected)
-    if remaining > 0 and out_lines:
-        selected = selected + out_lines[-remaining:]
-    if not selected:
-        return ""
-    excerpt = "\n".join(selected)
-    if len(excerpt) > max_chars:
-        excerpt = "..." + excerpt[-(max_chars - 3) :]
-    return excerpt
+    """Return a concise tail excerpt budgeting stderr first, then stdout with any remaining space."""
+    err_lines = [ln.rstrip() for ln in (stderr or "").splitlines() if ln.strip()][-max_lines:]
+    err_text = "\n".join(err_lines)
+    if len(err_text) > max_chars:
+        return "..." + err_text[-(max_chars - 3) :]
+    remaining_lines = max_lines - len(err_lines)
+    remaining_chars = max_chars - len(err_text) - (1 if err_text else 0)
+    if remaining_lines <= 0 or remaining_chars <= 4:
+        return err_text
+    out_lines = [ln.rstrip() for ln in (stdout or "").splitlines() if ln.strip()][-remaining_lines:]
+    out_text = "\n".join(out_lines)
+    if not out_text:
+        return err_text
+    if len(out_text) > remaining_chars:
+        out_text = "..." + out_text[-(remaining_chars - 3) :]
+    return f"{err_text}\n{out_text}" if err_text else out_text
 
 
 def resolve_context_invariants(
@@ -638,15 +641,26 @@ def resolve_context_invariants(
 
 
 _EXACT_UNITTEST_RUNNER = (
-    "import importlib.util, pathlib, sys, unittest\n"
+    "import importlib, importlib.util, pathlib, sys, unittest\n"
     "fp = pathlib.Path(sys.argv[1]).resolve()\n"
     "target = sys.argv[2]\n"
-    "spec = importlib.util.spec_from_file_location('_batten_bound_test', fp)\n"
-    "if spec is None or spec.loader is None:\n"
-    "    sys.stderr.write(f'could not load module from {fp}\\n')\n"
-    "    sys.exit(2)\n"
-    "mod = importlib.util.module_from_spec(spec)\n"
-    "spec.loader.exec_module(mod)\n"
+    "root = pathlib.Path(sys.argv[3]).resolve()\n"
+    "if str(root) not in sys.path:\n"
+    "    sys.path.insert(0, str(root))\n"
+    "mod = None\n"
+    "try:\n"
+    "    rel_parts = fp.relative_to(root).with_suffix('').parts\n"
+    "except ValueError:\n"
+    "    rel_parts = ()\n"
+    "if rel_parts and all(p.isidentifier() for p in rel_parts):\n"
+    "    mod = importlib.import_module('.'.join(rel_parts))\n"
+    "else:\n"
+    "    spec = importlib.util.spec_from_file_location('_batten_bound_test', fp)\n"
+    "    if spec is None or spec.loader is None:\n"
+    "        sys.stderr.write(f'could not load module from {fp}\\n')\n"
+    "        sys.exit(2)\n"
+    "    mod = importlib.util.module_from_spec(spec)\n"
+    "    spec.loader.exec_module(mod)\n"
     "suite = unittest.defaultTestLoader.loadTestsFromName(target, module=mod)\n"
     "res = unittest.TextTestRunner(verbosity=2).run(suite)\n"
     "if res.testsRun != 1 or res.failures or res.errors or res.skipped or res.expectedFailures or res.unexpectedSuccesses:\n"
@@ -706,7 +720,7 @@ def run_bound_invariant_verifiers_detailed(
                     )
                     continue
                 exact_id = matches[0]
-                cmd_list = [sys.executable, "-c", _EXACT_UNITTEST_RUNNER, str(fp), exact_id]
+                cmd_list = [sys.executable, "-c", _EXACT_UNITTEST_RUNNER, str(fp), exact_id, str(root)]
                 cmd_display = f"{sys.executable} -m unittest {exact_id} ({file_part})"
                 verifiers_run += 1
                 proc = subprocess.run(

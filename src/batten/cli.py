@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -120,10 +121,14 @@ def _apply_init_preset(root: Path, preset: str, created: list[str], scope: str |
         ],
     }
     scope_slug = re.sub(r"[^a-z0-9]+", "-", scope.lower()).strip("-") if scope else ""
+    existing_invariants, _ = load_invariants(root)
     for inv_id, applies, verify, summary in preset_invariants.get(preset, []):
         if scope:
             domain, slug = inv_id.split(".", 1)
             effective_id = f"{domain}.{scope_slug or 'pkg'}-{slug}"
+            if effective_id in existing_invariants and existing_invariants[effective_id].get("verify_cwd") != scope:
+                scope_hash = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:6]
+                effective_id = f"{domain}.{scope_slug or 'pkg'}-{scope_hash}-{slug}"
             scoped_applies = [f"{scope}/{g}" for g in applies]
         else:
             effective_id = inv_id
@@ -139,6 +144,7 @@ def _apply_init_preset(root: Path, preset: str, created: list[str], scope: str |
                 verify_cwd=scope,
             )
             created.append(p.relative_to(root).as_posix())
+            existing_invariants[effective_id] = {"verify_cwd": scope or ""}
         except FileExistsError:
             pass
 

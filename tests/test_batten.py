@@ -1581,7 +1581,7 @@ class TestBattenV6(unittest.TestCase):
             self.assertTrue(any("unknown top-level frontmatter key" in e for e in lock_errs))
             self.assertFalse(lock_path.exists())
 
-        # 9. Blank diff, blob diff ref, empty HEAD diff, stderr priority, and GitHub annotation escaping
+        # 9. Blank diff, blob diff ref, empty HEAD diff, stderr priority over 2 MB stdout, package-relative unittest, and slug collision
         mcp_blank = mcp_server.handle_mcp_request(
             REPO_ROOT,
             {"jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": {"name": "batten_check", "arguments": {"diff": "   "}}},
@@ -1590,10 +1590,52 @@ class TestBattenV6(unittest.TestCase):
         self.assertIsNotNone(intent.validate_diff_ref(REPO_ROOT, "HEAD:README.md"))
         _, empty_diff_matched = intent.resolve_context_invariants(REPO_ROOT, diff_ref="HEAD")
         self.assertEqual(empty_diff_matched, [])
-        excerpt = intent._format_failure_excerpt("FILLER\n" * 50000, "REAL_STDERR_CAUSE\n")
+        huge_stdout = ("FILLER_" + "X" * 200 + "\n") * 2000
+        excerpt = intent._format_failure_excerpt(huge_stdout, "REAL_STDERR_CAUSE\n")
         self.assertIn("REAL_STDERR_CAUSE", excerpt)
+        self.assertLessEqual(len(excerpt), 800)
         from batten import cli
         self.assertEqual(cli._escape_github_data("100% ok\nline2"), "100%25 ok%0Aline2")
+
+        # Package-relative import in bound unittest + apps/my app vs apps/my-app collision
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "src").mkdir()
+            (r / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+            (r / "tests").mkdir()
+            (r / "tests" / "__init__.py").write_text("", encoding="utf-8")
+            (r / "tests" / "helper.py").write_text("VALUE = 42\n", encoding="utf-8")
+            (r / "tests" / "test_pkg.py").write_text(
+                "import unittest\nfrom .helper import VALUE\nclass T(unittest.TestCase):\n    def test_value(self): self.assertEqual(VALUE, 42)\n",
+                encoding="utf-8",
+            )
+            intent.create_invariant(
+                r,
+                inv_id="pkg.rel-import",
+                applies_to=["src/*.py"],
+                verify=["tests/test_pkg.py::test_value"],
+                summary="Package-relative import works.",
+                status="active",
+            )
+            rel_errs, rel_run = intent.run_bound_invariant_verifiers_detailed(r)
+            self.assertEqual(rel_errs, [])
+            self.assertEqual(rel_run, 1)
+
+            for pkg_name in ("apps/my app", "apps/my-app"):
+                pdir = r / pkg_name
+                pdir.mkdir(parents=True)
+                (pdir / "package.json").write_text('{"name": "p"}\n', encoding="utf-8")
+                proc_col = subprocess.run(
+                    [sys.executable, str(REPO_ROOT / "bin" / "batten"), "--root", str(r), "init", "--preset", "auto", "--scope", pkg_name],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(proc_col.returncode, 0, proc_col.stderr)
+            invs_col, _ = intent.load_invariants(r)
+            cwds = {inv.get("verify_cwd") for inv in invs_col.values() if inv.get("verify_cwd")}
+            self.assertEqual(cwds, {"apps/my app", "apps/my-app"})
 
 
 if __name__ == "__main__":
