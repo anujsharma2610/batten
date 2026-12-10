@@ -2,13 +2,13 @@
 
 > **ESLint and `package-lock.json` keep human code and dependencies honest. Batten does the same thing for AI coding agents.**
 
-Batten is a zero-dependency Python 3 CLI that gives any repository one offline governance and verification layer across **Claude Code**, **OpenAI Codex**, **Gemini CLI**, **Cursor**, and **T3 Code**.
+Batten is a zero-dependency Python 3 CLI that gives any repository one offline governance and verification layer across **Claude Code**, **GitHub Copilot**, **OpenAI Codex**, **Gemini CLI**, **Cursor**, **Windsurf**, **AWS Kiro**, **JetBrains Junie**, **Cline/OpenCode**, and **T3 Code**.
 
 ## Highlights
 
 - **Zero runtime dependencies:** Runs on Python 3.10+ standard library alone—or as a single standalone executable (`dist/batten`). No server, no database, no API keys.
-- **Executable repo invariants (`batten/invariants/`):** Replace 500-line `AGENTS.md` manuals with short Markdown contracts scoped by file globs and bound to real tests. Agents load *only* the rules for the files they are about to edit (`batten context`).
-- **Write-once safety hooks (`hooks.yaml`):** Define guardrails once and compile directly into `.claude/settings.json`, `.gemini/settings.json`, `.codex/hooks.json`, `.cursor/hooks.json`, and `lefthook.yml`—with per-entry ownership that preserves your existing settings and manual hooks.
+- **Executable repo invariants (`batten/invariants/`):** Replace 500-line `AGENTS.md` manuals with short Markdown contracts scoped by file globs and bound to real tests. Agents load *only* the rules for the files they are about to edit (`batten context` or `batten mcp`).
+- **Write-once safety hooks (`hooks.yaml`):** Define `pre_shell`, `pre_write`, `post_edit`, and `pre_stop` guardrails once (including built-in `shell-guard`, `secret-guard`, `frozen-files`, and `context-inject`) and compile into `.claude/settings.json`, `.gemini/settings.json`, `.codex/hooks.json`, `.cursor/hooks.json`, `.github/hooks/batten.json`, `.windsurf/hooks.json`, `.kiro/hooks/batten.json`, and `lefthook.yml` (with PowerShell keys for Windows).
 - **Closed skill lockfile & security audit:** Pin every installed skill by SHA-256 tree hash (`.batten/skill-policy.json`) and scan skills, native hook configs, and docs for prompt injection, hidden Unicode, and unsafe shell commands (SARIF 2.1.0 & GitHub PR annotations).
 - **Tamper-evident PR evidence & worktree leases:** Verify live Git diffs, risk tiers, and HMAC-SHA256 signed CI check results (`batten evidence collect|sign|verify`), and coordinate shared local resources across parallel Git worktrees (`batten lease`).
 
@@ -77,14 +77,16 @@ $ batten context src/batten/evidence.py
 
 | Command | Purpose |
 | :--- | :--- |
-| `batten init` | Scaffold `AGENTS.src.md`, `AGENTS.md`, `CLAUDE.md`, and `.gemini/settings.json` |
+| `batten init [--preset auto] [--all-harnesses]` | Scaffold `AGENTS.src.md`, harness pointers (Claude, Gemini, Copilot, Junie), and starter presets |
+| `batten doctor [--json]` | Check Python/Git, `AGENTS.md` drift, compiled hook targets, invariants, skill lockfile, and leases |
+| `batten mcp` | Run zero-dependency stdio MCP server exposing `context`, `check`, `audit`, `doctor`, and `lease` |
 | `batten context [paths...] [--prime] [--diff <ref>] [--json]` | Load only invariants matching target files (or a `--prime` session snapshot) |
 | `batten intent list\|new\|supersede` | Manage semantic `domain.slug` invariants under `batten/invariants/` |
-| `batten compile` | Compile `AGENTS.src.md` → `AGENTS.md` and `hooks.yaml` → Claude, Gemini, Codex, Cursor, Lefthook |
+| `batten compile` | Compile `AGENTS.src.md` and `hooks.yaml` across Claude, Copilot, Codex, Gemini, Cursor, Windsurf, Kiro, Lefthook |
 | `batten lock` | Pin installed skills into closed-inventory `.batten/skill-policy.json` |
 | `batten check [--verify-invariants] [--diff <ref>]` | Run all deterministic checks, bound invariant tests, and tests-not-weakened |
 | `batten audit [--sarif] [--output-format github]` | Static security & prompt-injection scan across skills, native hooks, and docs |
-| `batten hook --adapter <harness> <phase>` | Fail-closed stdlib Python hook dispatcher (no Bash/`jq`) |
+| `batten hook --adapter <harness> <phase>` | Fail-closed stdlib Python hook dispatcher (`shell-guard`, `secret-guard`, `frozen-files`, `context-inject`) |
 | `batten evidence collect\|sign\|verify\|render` | Process-isolated, HMAC-SHA256 signed PR evidence bundles |
 | `batten pack [--out dist]` | Compile portable skill packs & RFC 8615 `.well-known/agent-skills/` (`.tar.gz` for resource-bearing skills) |
 | `batten bundle [--out dist/batten]` | Build a byte-reproducible single-file Python 3 executable |

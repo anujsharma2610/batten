@@ -2,6 +2,17 @@
 
 All notable changes to Batten are documented in this file.
 
+## [1.1.0] - 2026-12-10
+
+Workplace harness parity, `pre_write` built-in guards, zero-friction onboarding, and a zero-dependency stdio MCP server completing the AAIF Trifecta (`AGENTS.md` + `SKILL.md` + `MCP`).
+
+### Added
+- **GitHub Copilot, Windsurf Cascade, AWS Kiro, and JetBrains Junie support:** `batten compile` now emits `.github/hooks/batten.json` (with both `bash` and `powershell` commands), `.windsurf/hooks.json` (with `command` and `powershell`), and `.kiro/hooks/batten.json` with strict ownership protection; `batten init` adds `--with-copilot`, `--with-junie`, and `--all-harnesses`.
+- **`pre_write` hook phase & 3 fail-closed built-in guards:** `builtin:secret-guard` (blocks `.env`/private-key file writes and secret token payloads), `builtin:frozen-files <globs...>` (blocks edits to protected paths across POSIX and Windows paths), and `builtin:context-inject` (auto-injects matching active invariants when an agent edits a governed file).
+- **`batten mcp` zero-dependency stdio MCP server:** Pure Python 3.10+ stdlib JSON-RPC 2.0 server exposing `batten_context`, `batten_intent_list`, `batten_check`, `batten_audit`, `batten_doctor`, `batten_status`, and `batten_lease`.
+- **`batten doctor` & `batten init --preset`:** Single-command workspace/harness health check (`batten doctor [--json]`) and stack-aware scaffolding (`batten init --preset auto|python|node-ts|nestjs-prisma|expo-rn|go|rust`).
+- **Expanded security audit & Windows CI:** `batten audit` now scans `.github/hooks/*.json`, `.windsurf/hooks.json`, `.kiro/hooks/*.json`, `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `.windsurf/rules/*.md`, `.kiro/steering/*.md`, and `.junie/guidelines.md`; CI matrix now includes `windows-latest`.
+
 ## [1.0.0] - 2026-12-10
 
 First stable release of Batten — zero-dependency Python 3 CLI for repository-owned skill policies, executable invariants, portable safety hooks, and authenticated PR verification.

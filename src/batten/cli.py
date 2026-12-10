@@ -25,6 +25,7 @@ from .intent import (
     validate_diff_ref,
 )
 from .llp_design import check_design_md, check_llp_v2
+from .mcp_server import serve_mcp_stdio
 from .pack import compile_skill_pack
 from .readiness import format_status_terminal, inspect_repo_status
 from .shed import analyze_shedding
@@ -366,6 +367,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    return serve_mcp_stdio(root)
+
+
 def cmd_evidence(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     if args.ev_cmd == "collect":
@@ -582,6 +588,9 @@ def main() -> int:
     p_doc = sub.add_parser("doctor", help="Inspect environment, harness hook wiring, compile drift, invariants, and leases")
     p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio MCP JSON-RPC 2.0 server (context, check, audit, doctor, lease)")
+    p_mcp.set_defaults(func=cmd_mcp)
 
     p_ctx = sub.add_parser("context", help="Return glob-scoped active invariants or --prime session snapshot")
     p_ctx.add_argument("paths", nargs="*", help="Target file paths (defaults to git diff when omitted)")

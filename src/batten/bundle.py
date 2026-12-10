@@ -19,6 +19,7 @@ MODULE_ORDER = [
     "readiness.py",
     "evidence.py",
     "doctor.py",
+    "mcp_server.py",
     "bundle.py",
     "cli.py",
 ]

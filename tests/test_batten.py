@@ -1185,5 +1185,52 @@ class TestBattenV6(unittest.TestCase):
             self.assertFalse((root / ".windsurf" / "hooks.json").exists())
             self.assertFalse((root / ".kiro" / "hooks" / "batten.json").exists())
 
+    def test_v11_mcp_stdio_server(self) -> None:
+        from batten import mcp_server
+
+        # 1. Protocol lifecycle, tools/list, tools/call (context, doctor, lease, check), and error handling
+        init_resp = mcp_server.handle_mcp_request(REPO_ROOT, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+        self.assertIsNotNone(init_resp)
+        self.assertEqual(init_resp["result"]["serverInfo"]["name"], "batten")
+        self.assertIsNone(mcp_server.handle_mcp_request(REPO_ROOT, {"jsonrpc": "2.0", "method": "notifications/initialized"}))
+
+        list_resp = mcp_server.handle_mcp_request(REPO_ROOT, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tool_names = {t["name"] for t in list_resp["result"]["tools"]}
+        self.assertTrue({"batten_context", "batten_check", "batten_audit", "batten_doctor", "batten_lease"}.issubset(tool_names))
+
+        ctx_resp = mcp_server.handle_mcp_request(
+            REPO_ROOT,
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "batten_context", "arguments": {"paths": ["src/batten/mcp_server.py"]}}},
+        )
+        self.assertFalse(ctx_resp["result"]["isError"])
+        self.assertIn("runtime.mcp-stdlib-only", ctx_resp["result"]["content"][0]["text"])
+
+        bad_tool = mcp_server.handle_mcp_request(
+            REPO_ROOT,
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "no_such_tool", "arguments": {}}},
+        )
+        self.assertTrue(bad_tool["result"]["isError"])
+
+        # 2. End-to-end stdio subprocess test via CLI including malformed JSON recovery
+        stdin_payload = "\n".join([
+            "{not-valid-json",
+            json.dumps({"jsonrpc": "2.0", "id": 10, "method": "ping"}),
+            json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "batten_doctor", "arguments": {}}}),
+        ]) + "\n"
+        proc = subprocess.run(
+            [sys.executable, str(BATTEN_BIN), "--root", str(REPO_ROOT), "mcp"],
+            input=stdin_payload,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0]["error"]["code"], -32700)
+        self.assertEqual(lines[1]["id"], 10)
+        self.assertEqual(lines[1]["result"], {})
+        self.assertEqual(lines[2]["id"], 11)
+        self.assertFalse(lines[2]["result"]["isError"])
+
 if __name__ == "__main__":
     unittest.main()
