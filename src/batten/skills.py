@@ -477,6 +477,12 @@ def _git_tracked_file_set(root: Path) -> set[str] | None:
     return {chunk.decode("utf-8", errors="surrogateescape") for chunk in p.stdout.split(b"\x00") if chunk}
 
 
+def _strip_leading_dot_slash(p: str) -> str:
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
 def build_skills_report(root: Path) -> dict[str, Any]:
     """Read-only inventory of discovered skills using the exact discovery model of check/lock/pack."""
     config, cfg_errs = load_batten_config(root)
@@ -493,7 +499,7 @@ def build_skills_report(root: Path) -> dict[str, Any]:
                 for k, v in ext_raw.get("skills", {}).items():
                     ext_lock_names.add(str(k))
                     if isinstance(v, dict) and isinstance(v.get("skillPath"), str):
-                        ext_lock_paths.add(v["skillPath"].lstrip("./"))
+                        ext_lock_paths.add(_strip_leading_dot_slash(v["skillPath"]))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
 
@@ -501,9 +507,10 @@ def build_skills_report(root: Path) -> dict[str, Any]:
     if policy_kind == "batten" and isinstance(policy_data, dict):
         for entry in policy_data.get("skills", {}).values():
             if isinstance(entry, dict) and isinstance(entry.get("path"), str):
-                batten_locked_by_path[entry["path"].lstrip("./")] = entry
+                batten_locked_by_path[_strip_leading_dot_slash(entry["path"])] = entry
 
     items: list[dict[str, Any]] = []
+    seen_names: dict[str, str] = {}
     total_meta_chars = 0
     tracked_count = 0
     untracked_count = 0
@@ -538,12 +545,28 @@ def build_skills_report(root: Path) -> dict[str, Any]:
                     eco_keys = sorted(set(fm.keys()) & ECOSYSTEM_SKILL_KEYS)
                     if eco_keys:
                         item_warns.append(f"ecosystem frontmatter key(s): {eco_keys}")
-                    if not name or not SKILL_NAME_RE.match(name) or len(name) > 64:
+                    if not isinstance(name, str) or not name or not SKILL_NAME_RE.match(name) or len(name) > 64:
                         item_errs.append(f"invalid name {name!r}")
                     elif name != child.name:
                         item_errs.append(f"name {name!r} does not match dir {child.name!r}")
-                    if not desc or len(desc) > 1024:
+                    elif name in seen_names:
+                        item_errs.append(f"duplicate skill name '{name}' (already in {seen_names[name]})")
+                    else:
+                        seen_names[name] = rel
+                    if not isinstance(desc, str) or not desc or len(desc) > 1024:
                         item_errs.append("description missing or > 1024 chars")
+                    compat = fm.get("compatibility")
+                    if compat is not None and (not isinstance(compat, str) or len(compat) > 500):
+                        item_errs.append("compatibility must be a string <= 500 chars")
+                    meta = fm.get("metadata")
+                    if meta is not None and (
+                        not isinstance(meta, dict)
+                        or not all(isinstance(k, str) and isinstance(v, str) for k, v in meta.items())
+                    ):
+                        item_errs.append("metadata must be a string-to-string map")
+                    allowed_tools = fm.get("allowed-tools")
+                    if allowed_tools is not None and not isinstance(allowed_tools, str):
+                        item_errs.append("allowed-tools must be a space-delimited string")
 
         if git_tracked is True:
             tracked_count += 1
