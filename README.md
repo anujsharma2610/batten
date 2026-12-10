@@ -69,7 +69,11 @@ batten check --verify-invariants && batten audit
 ### Add to GitHub Actions
 
 ```yaml
-- uses: anujsharma2610/batten@v1
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+
+- uses: anujsharma2610/batten@v1.2.0
   with:
     diff_base: origin/main
     verify_invariants: "true"

@@ -316,6 +316,11 @@ def check_skills_lock(root: Path) -> list[str]:
 
 def generate_skills_lock(root: Path, source_label: str = "local", out_path: Path | None = None) -> tuple[Path, int, list[str]]:
     """Generate/update closed-inventory skill policy for all discovered skills in root."""
+    lock_path = out_path or (root / ".batten" / "skill-policy.json")
+    validation_errs, _ = check_skills(root)
+    if validation_errs:
+        return lock_path, 0, validation_errs
+
     sha = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True
     ).stdout.strip()
@@ -323,7 +328,6 @@ def generate_skills_lock(root: Path, source_label: str = "local", out_path: Path
         sha = "0" * 40
 
     skills_map: dict[str, Any] = {}
-    parsed_fms: list[dict[str, Any]] = []
     errors: list[str] = []
     for child in discover_skill_dirs(root):
         if has_symlink_ancestor(child, root):
@@ -343,7 +347,6 @@ def generate_skills_lock(root: Path, source_label: str = "local", out_path: Path
         if hash_errs or not digest:
             errors.extend(hash_errs)
             continue
-        parsed_fms.append(fm)
         allowed = str(fm.get("allowed-tools", ""))
         uses_shell = "Bash" in allowed or (child / "scripts").exists()
         rel = child.relative_to(root).as_posix()
@@ -360,14 +363,6 @@ def generate_skills_lock(root: Path, source_label: str = "local", out_path: Path
                 "write_paths": [],
             },
         }
-    if len(skills_map) > MAX_ACTIVE_SKILLS:
-        errors.append(f"active skill count {len(skills_map)} exceeds hard budget of {MAX_ACTIVE_SKILLS}")
-    total_meta_chars = sum(len(str(fm.get("name", ""))) + len(str(fm.get("description", ""))) for fm in parsed_fms)
-    if total_meta_chars > MAX_SKILL_META_CHARS:
-        errors.append(
-            f"aggregate skill metadata {total_meta_chars} chars exceeds 8,000-char Level 1 truncation budget"
-        )
-    lock_path = out_path or (root / ".batten" / "skill-policy.json")
     if not errors:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path.write_text(json.dumps({"version": 1, "skills": skills_map}, indent=2) + "\n", encoding="utf-8")

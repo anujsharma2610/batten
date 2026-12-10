@@ -12,6 +12,7 @@ from .doctor import run_doctor
 from .intent import (
     format_context_markdown,
     load_invariants,
+    normalize_diff_ref,
     resolve_context_invariants,
     validate_diff_ref,
 )
@@ -89,15 +90,15 @@ def _call_mcp_tool(root: Path, name: str, arguments: dict[str, Any]) -> tuple[st
         if paths_arg is not None:
             if not isinstance(paths_arg, list) or not all(isinstance(p, str) for p in paths_arg):
                 return "Invalid 'paths': expected list of strings.", True
-        diff_ref = arguments.get("diff")
-        if diff_ref is not None:
-            if not isinstance(diff_ref, str):
-                return "Invalid 'diff': expected string.", True
-            if diff_ref.strip():
-                diff_err = validate_diff_ref(root, diff_ref)
-                if diff_err:
-                    return diff_err, True
-        paths, matched = resolve_context_invariants(root, paths=paths_arg or None, diff_ref=diff_ref)
+        diff_arg = arguments.get("diff")
+        norm_diff, norm_err = normalize_diff_ref(diff_arg)
+        if norm_err:
+            return norm_err, True
+        if norm_diff is not None:
+            diff_err = validate_diff_ref(root, norm_diff)
+            if diff_err:
+                return diff_err, True
+        paths, matched = resolve_context_invariants(root, paths=paths_arg or None, diff_ref=norm_diff)
         if arguments.get("prime"):
             cont_path = root / ".agent" / "CONTINUITY.md"
             continuity = cont_path.read_text(encoding="utf-8").strip() if cont_path.exists() else ""
@@ -116,12 +117,12 @@ def _call_mcp_tool(root: Path, name: str, arguments: dict[str, Any]) -> tuple[st
         return json.dumps({"invariants": list(invariants.values()), "errors": errs}, indent=2), bool(errs)
 
     if name == "batten_check":
-        diff_ref = arguments.get("diff")
-        if diff_ref is not None and not isinstance(diff_ref, str):
+        diff_arg = arguments.get("diff")
+        if diff_arg is not None and not isinstance(diff_arg, str):
             return "Invalid 'diff': expected string.", True
         result = run_check_suite(
             root,
-            diff_ref=diff_ref if (isinstance(diff_ref, str) and diff_ref.strip()) else None,
+            diff_ref=diff_arg,
             verify_invariants=bool(arguments.get("verify_invariants")),
         )
         return json.dumps(result, indent=2), not result["ok"]

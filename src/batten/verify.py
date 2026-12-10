@@ -13,6 +13,7 @@ from .context import check_context
 from .intent import (
     check_invariants,
     load_invariants,
+    normalize_diff_ref,
     run_bound_invariant_verifiers_detailed,
     validate_diff_ref,
 )
@@ -46,17 +47,20 @@ def run_check_suite(
     errors.extend(check_llp_v2(root))
     errors.extend(check_design_md(root))
 
-    if diff_ref:
-        diff_err = validate_diff_ref(root, diff_ref)
+    norm_diff, norm_err = normalize_diff_ref(diff_ref)
+    if norm_err:
+        errors.append(norm_err)
+    elif norm_diff is not None:
+        diff_err = validate_diff_ref(root, norm_diff)
         if diff_err:
             errors.append(diff_err)
         else:
-            errors.extend(check_tests_not_weakened(root, diff_ref))
+            errors.extend(check_tests_not_weakened(root, norm_diff))
 
     invariants, _ = load_invariants(root)
     verifiers_run = 0
     if verify_invariants and not errors:
-        v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(root, diff_ref=diff_ref)
+        v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(root, diff_ref=norm_diff)
         errors.extend(v_errs)
 
     return {

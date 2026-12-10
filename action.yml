@@ -33,8 +33,31 @@ runs:
         BATTEN_OUTPUT_FORMAT: ${{ inputs.output_format }}
         PYTHONUTF8: "1"
       run: |
-        PYTHON_BIN="$(command -v python3 || command -v python)"
+        case "$BATTEN_VERIFY_INVARIANTS" in
+          true|false) ;;
+          *)
+            echo "::error::Invalid verify_invariants input '$BATTEN_VERIFY_INVARIANTS' (expected 'true' or 'false')."
+            exit 1
+            ;;
+        esac
+        case "$BATTEN_RUN_AUDIT" in
+          true|false) ;;
+          *)
+            echo "::error::Invalid run_audit input '$BATTEN_RUN_AUDIT' (expected 'true' or 'false')."
+            exit 1
+            ;;
+        esac
+        PYTHON_BIN=""
+        if command -v python3 >/dev/null 2>&1; then
+          PYTHON_BIN="$(command -v python3)"
+        elif command -v python >/dev/null 2>&1; then
+          PYTHON_BIN="$(command -v python)"
+        fi
         if [ -z "$PYTHON_BIN" ]; then
+          echo "::error::Python 3.10+ is required to run Batten."
+          exit 1
+        fi
+        if ! "$PYTHON_BIN" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1; then
           echo "::error::Python 3.10+ is required to run Batten."
           exit 1
         fi

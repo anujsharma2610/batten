@@ -1,6 +1,7 @@
 """Part 1c: Executable Invariants — semantic domain contracts, strict POSIX globs, @batten#anchor validation, superseded_by chains, and verify: bindings."""
 from __future__ import annotations
 
+import ast
 import functools
 import os
 import re
@@ -204,6 +205,7 @@ def load_invariants(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
         status = str(fm.get("status", "")).lower()
         applies_to = fm.get("applies_to", [])
         verify_list = fm.get("verify", [])
+        verify_cwd = str(fm.get("verify_cwd", "") or "").strip()
         superseded_by = str(fm.get("superseded_by", "") or "")
 
         if not inv_id or not INTENT_ID_RE.match(inv_id):
@@ -243,6 +245,7 @@ def load_invariants(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
             "status": status,
             "applies_to": applies_to if isinstance(applies_to, list) else [],
             "verify": verify_list,
+            "verify_cwd": verify_cwd,
             "superseded_by": superseded_by,
             "anchors": sorted(_extract_heading_slugs(body)),
             "summary": summary,
@@ -250,6 +253,81 @@ def load_invariants(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
         }
 
     return invariants, errors
+
+
+def _has_symlink_ancestor_intent(path: Path, root: Path) -> bool:
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return path.is_symlink()
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _is_in_nested_batten_root(path: Path, root: Path) -> bool:
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return False
+    cur = root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if _is_nested_batten_root(cur, root):
+            return True
+    if path.is_dir() and _is_nested_batten_root(path, root):
+        return True
+    return False
+
+
+def _validate_verify_cwd(root: Path, inv_file: str, verify_cwd: str) -> tuple[Path | None, str | None]:
+    if not verify_cwd:
+        return root, None
+    p = Path(verify_cwd)
+    if p.is_absolute():
+        return None, f"{inv_file}: verify_cwd must be a relative path inside the repo ('{verify_cwd}')"
+    target = root / p
+    if _has_symlink_ancestor_intent(target, root):
+        return None, f"{inv_file}: verify_cwd must not traverse symlinks ('{verify_cwd}')"
+    try:
+        resolved = target.resolve()
+        if not resolved.is_relative_to(root.resolve()):
+            return None, f"{inv_file}: verify_cwd escapes repository root ('{verify_cwd}')"
+    except OSError as exc:
+        return None, f"{inv_file}: unreadable verify_cwd '{verify_cwd}' ({exc})"
+    if not target.is_dir():
+        return None, f"{inv_file}: verify_cwd directory not found ('{verify_cwd}')"
+    return target, None
+
+
+def _resolve_python_unittest_targets(fp: Path, symbol: str) -> tuple[list[str], str | None]:
+    """Use AST to resolve exact Python test symbol ('test_name' or 'ClassName.test_name') in fp."""
+    try:
+        tree = ast.parse(fp.read_text(encoding="utf-8", errors="replace"), filename=str(fp))
+    except SyntaxError as exc:
+        return [], f"syntax error in '{fp.name}': {exc}"
+    if "." in symbol:
+        cls_name, method_name = symbol.split(".", 1)
+        matches: list[str] = []
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == method_name:
+                        matches.append(f"{cls_name}.{method_name}")
+        return matches, None
+    class_matches: list[str] = []
+    top_matches: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == symbol:
+                    class_matches.append(f"{node.name}.{symbol}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == symbol:
+            top_matches.append(symbol)
+    return (class_matches or top_matches), None
 
 
 def _check_verify_target_exists(root: Path, inv_file: str, target: str) -> str | None:
@@ -261,8 +339,17 @@ def _check_verify_target_exists(root: Path, inv_file: str, target: str) -> str |
         fp = root / file_part
         if not fp.is_file():
             return f"{inv_file}: bound verify file not found '{file_part}'"
+        if file_part.endswith(".py"):
+            matches, parse_err = _resolve_python_unittest_targets(fp, symbol)
+            if parse_err:
+                return f"{inv_file}: {parse_err}"
+            if not matches:
+                return f"{inv_file}: bound verify symbol '{symbol}' not found in '{file_part}'"
+            if len(matches) > 1:
+                return f"{inv_file}: ambiguous bound verify symbol '{symbol}' in '{file_part}' (matches {matches}; qualify as ClassName.method)"
+            return None
         content = fp.read_text(encoding="utf-8", errors="replace")
-        if not re.search(rf"\bdef\s+{re.escape(symbol)}\b|\b{re.escape(symbol)}\b", content):
+        if not re.search(rf"\b{re.escape(symbol)}\b", content):
             return f"{inv_file}: bound verify symbol '{symbol}' not found in '{file_part}'"
         return None
     fp = root / target
@@ -316,6 +403,10 @@ def check_invariants(root: Path) -> list[str]:
 
         if inv["status"] != "active":
             continue
+        if inv.get("verify_cwd"):
+            _, cwd_err = _validate_verify_cwd(root, inv["file"], inv["verify_cwd"])
+            if cwd_err:
+                errors.append(cwd_err)
         for target in inv["verify"]:
             err = _check_verify_target_exists(root, inv["file"], target)
             if err:
@@ -395,12 +486,32 @@ def check_invariants(root: Path) -> list[str]:
     return errors
 
 
+def normalize_diff_ref(diff_ref: Any) -> tuple[str | None, str | None]:
+    """Normalize optional --diff argument; reject explicit blank or non-string values."""
+    if diff_ref is None:
+        return None, None
+    if not isinstance(diff_ref, str) or not diff_ref.strip():
+        return None, "invalid --diff ref: must be a non-empty Git commit ref"
+    cleaned = diff_ref.strip()
+    if cleaned.startswith("-"):
+        return None, f"invalid --diff ref '{cleaned}': cannot start with '-'"
+    return cleaned, None
+
+
 def validate_diff_ref(root: Path, diff_ref: str) -> str | None:
-    """Verify that diff_ref resolves to a valid Git revision before running diff-scoped checks."""
-    proc = subprocess.run(["git", "rev-parse", "--verify", diff_ref], cwd=str(root), capture_output=True, text=True)
+    """Verify that diff_ref resolves to a valid Git commit before running diff-scoped checks."""
+    cleaned, norm_err = normalize_diff_ref(diff_ref)
+    if norm_err or not cleaned:
+        return norm_err or "invalid --diff ref"
+    proc = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{cleaned}^{{commit}}"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+    )
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "invalid revision").strip()
-        return f"invalid --diff ref '{diff_ref}': {detail}"
+        detail = (proc.stderr or proc.stdout or "invalid commit revision").strip()
+        return f"invalid --diff ref '{cleaned}': {detail}"
     return None
 
 
@@ -418,11 +529,16 @@ def _git_changed_paths(root: Path, diff_ref: str | None) -> list[str]:
 
 
 def _format_failure_excerpt(stdout: str, stderr: str, max_lines: int = 10, max_chars: int = 800) -> str:
-    """Return a concise tail excerpt of stderr/stdout for verifier failure diagnostics."""
-    combined_lines = [ln.rstrip() for ln in ((stderr or "").splitlines() + (stdout or "").splitlines()) if ln.strip()]
-    if not combined_lines:
+    """Return a concise tail excerpt prioritizing stderr lines before stdout filler."""
+    err_lines = [ln.rstrip() for ln in (stderr or "").splitlines() if ln.strip()]
+    out_lines = [ln.rstrip() for ln in (stdout or "").splitlines() if ln.strip()]
+    selected = err_lines[-max_lines:]
+    remaining = max_lines - len(selected)
+    if remaining > 0 and out_lines:
+        selected = selected + out_lines[-remaining:]
+    if not selected:
         return ""
-    excerpt = "\n".join(combined_lines[-max_lines:])
+    excerpt = "\n".join(selected)
     if len(excerpt) > max_chars:
         excerpt = "..." + excerpt[-(max_chars - 3) :]
     return excerpt
@@ -436,59 +552,51 @@ def resolve_context_invariants(
     """Return (resolved_paths, matching_active_invariants) for progressive-disclosure agent orientation."""
     invariants, _ = load_invariants(root)
     active = [inv for inv in invariants.values() if inv["status"] == "active"]
+    root_resolved = root.resolve()
 
     target_paths: list[str] = []
     if paths:
         for p in paths:
             is_trailing_dir = p.endswith("/") or p.endswith("\\")
             candidate = Path(p)
-            if candidate.is_absolute():
-                try:
-                    rel_p = candidate.resolve().relative_to(root.resolve()).as_posix()
-                except ValueError:
-                    rel_p = p
-            else:
-                rel_p = _strip_dot_slash(Path(p).as_posix())
+            full_candidate = candidate if candidate.is_absolute() else (root / candidate)
+            if _has_symlink_ancestor_intent(full_candidate, root):
+                continue
+            try:
+                resolved = full_candidate.resolve()
+                rel_p = resolved.relative_to(root_resolved).as_posix()
+            except (OSError, ValueError):
+                continue
+            if _is_in_nested_batten_root(root / rel_p, root):
+                continue
             if is_trailing_dir and rel_p and not rel_p.endswith("/") and rel_p != ".":
                 rel_p += "/"
             target_paths.append(rel_p)
+        if not target_paths:
+            return [], []
     else:
         target_paths = _git_changed_paths(root, diff_ref)
-
-    if not target_paths:
-        return [], active
+        if not target_paths:
+            # Explicit diff_ref with empty diff matches 0 invariants; absent scope returns all active invariants
+            return [], ([] if diff_ref is not None else active)
 
     repo_files_cache: list[str] | None = None
     expanded_files: list[str] = []
-    dir_prefixes: list[str] = []
     for rel in target_paths:
         clean_rel = _strip_dot_slash(rel).rstrip("/")
-        is_dir_hint = rel.endswith("/") or clean_rel in ("", ".") or (root / clean_rel).is_dir()
-        if is_dir_hint:
+        candidate_path = root / clean_rel if clean_rel not in ("", ".") else root
+        if clean_rel in ("", ".") or candidate_path.is_dir():
             if repo_files_cache is None:
                 repo_files_cache = _iter_repo_files(root)
             if clean_rel in ("", "."):
                 expanded_files.extend(repo_files_cache)
             else:
                 prefix = clean_rel + "/"
-                dir_prefixes.append(prefix)
                 expanded_files.extend(rf for rf in repo_files_cache if rf.startswith(prefix))
-        else:
+        elif not rel.endswith("/"):
             expanded_files.append(clean_rel)
 
     matched_ids: set[str] = set()
-    for prefix in dir_prefixes:
-        placeholder = prefix + "__batten_dir_probe__"
-        for inv in active:
-            if inv["file"].startswith(prefix):
-                matched_ids.add(inv["id"])
-                continue
-            for g in inv["applies_to"]:
-                norm_g = _strip_dot_slash(g)
-                if norm_g.startswith(prefix) or _glob_matches(placeholder, norm_g):
-                    matched_ids.add(inv["id"])
-                    break
-
     for rel in dict.fromkeys(expanded_files):
         norm_rel = _strip_dot_slash(rel)
         for inv in active:
@@ -505,8 +613,15 @@ def resolve_context_invariants(
                     matched_ids.add(inv["id"])
                     break
         fp = root / rel
-        if fp.is_file() and (fp.suffix in INTENT_SOURCE_EXTS or fp.suffix.lower() == ".md"):
+        if (
+            fp.is_file()
+            and not _has_symlink_ancestor_intent(fp, root)
+            and not _is_in_nested_batten_root(fp, root)
+            and (fp.suffix in INTENT_SOURCE_EXTS or fp.suffix.lower() == ".md")
+        ):
             try:
+                if fp.stat().st_size > MAX_INTENT_SCAN_BYTES:
+                    continue
                 raw_text = fp.read_text(encoding="utf-8")
                 if _BATTEN_TAG not in raw_text:
                     continue
@@ -522,6 +637,23 @@ def resolve_context_invariants(
     return target_paths, matched
 
 
+_EXACT_UNITTEST_RUNNER = (
+    "import importlib.util, pathlib, sys, unittest\n"
+    "fp = pathlib.Path(sys.argv[1]).resolve()\n"
+    "target = sys.argv[2]\n"
+    "spec = importlib.util.spec_from_file_location('_batten_bound_test', fp)\n"
+    "if spec is None or spec.loader is None:\n"
+    "    sys.stderr.write(f'could not load module from {fp}\\n')\n"
+    "    sys.exit(2)\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(mod)\n"
+    "suite = unittest.defaultTestLoader.loadTestsFromName(target, module=mod)\n"
+    "res = unittest.TextTestRunner(verbosity=2).run(suite)\n"
+    "if res.testsRun != 1 or res.failures or res.errors or res.skipped or res.expectedFailures or res.unexpectedSuccesses:\n"
+    "    sys.exit(1)\n"
+)
+
+
 def run_bound_invariant_verifiers_detailed(
     root: Path,
     paths: list[str] | None = None,
@@ -530,50 +662,74 @@ def run_bound_invariant_verifiers_detailed(
     """Execute bound verify: targets and return (errors, verifiers_run) with rich failure excerpts."""
     _, matched = resolve_context_invariants(root, paths=paths, diff_ref=diff_ref)
     errors: list[str] = []
-    seen_targets: set[str] = set()
+    seen_targets: set[tuple[str, str]] = set()
     verifiers_run = 0
 
     for inv in matched:
+        run_cwd, cwd_err = _validate_verify_cwd(root, inv["file"], inv.get("verify_cwd", ""))
+        if cwd_err or run_cwd is None:
+            errors.append(cwd_err or f"{inv['file']}: invalid verify_cwd")
+            continue
         for target in inv["verify"]:
-            if target in seen_targets:
+            dedup_key = (str(run_cwd), target)
+            if dedup_key in seen_targets:
                 continue
-            seen_targets.add(target)
+            seen_targets.add(dedup_key)
             if target.startswith("cmd:"):
                 cmd_str = target[4:].strip()
                 verifiers_run += 1
-                proc = subprocess.run(cmd_str, cwd=str(root), shell=True, capture_output=True, text=True, timeout=180)
+                proc = subprocess.run(cmd_str, cwd=str(run_cwd), shell=True, capture_output=True, text=True, timeout=180)
                 if proc.returncode != 0:
                     excerpt = _format_failure_excerpt(proc.stdout or "", proc.stderr or "")
-                    msg = f"invariant {inv['id']}: verify command failed (exit {proc.returncode}) [{cmd_str}]"
+                    cwd_note = f" in {inv['verify_cwd']}" if inv.get("verify_cwd") else ""
+                    msg = f"invariant {inv['id']}: verify command failed (exit {proc.returncode}) [{cmd_str}{cwd_note}]"
                     if excerpt:
                         msg += f"\n{excerpt}"
                     errors.append(msg)
             elif "::" in target and target.split("::", 1)[0].endswith(".py"):
                 file_part, test_name = target.split("::", 1)
-                cmd_list = [sys.executable, "-m", "unittest", "-k", test_name, file_part]
-                cmd_display = f"python -m unittest -k {test_name} {file_part}"
+                fp = root / file_part
+                if not fp.is_file():
+                    errors.append(f"invariant {inv['id']}: bound test file not found '{file_part}'")
+                    continue
+                matches, parse_err = _resolve_python_unittest_targets(fp, test_name)
+                if parse_err:
+                    errors.append(f"invariant {inv['id']}: {parse_err}")
+                    continue
+                if not matches:
+                    errors.append(f"invariant {inv['id']}: bound test symbol '{test_name}' not found in '{file_part}'")
+                    continue
+                if len(matches) > 1:
+                    errors.append(
+                        f"invariant {inv['id']}: ambiguous bound test symbol '{test_name}' in '{file_part}' "
+                        f"(matches {matches}; qualify as ClassName.method)"
+                    )
+                    continue
+                exact_id = matches[0]
+                cmd_list = [sys.executable, "-c", _EXACT_UNITTEST_RUNNER, str(fp), exact_id]
+                cmd_display = f"{sys.executable} -m unittest {exact_id} ({file_part})"
                 verifiers_run += 1
                 proc = subprocess.run(
                     cmd_list,
-                    cwd=str(root),
+                    cwd=str(run_cwd),
                     capture_output=True,
                     text=True,
                     timeout=180,
                 )
                 stderr = proc.stderr or ""
                 stdout = proc.stdout or ""
-                if proc.returncode != 0 or "Ran 0 tests" in stderr:
-                    excerpt = _format_failure_excerpt(stdout, stderr)
-                    msg = f"invariant {inv['id']}: bound test '{target}' failed or ran 0 tests [{cmd_display}]"
-                    if excerpt:
-                        msg += f"\n{excerpt}"
-                    errors.append(msg)
-                elif re.search(r"\b(skipped|expected failures|unexpected successes)=", stderr):
+                if re.search(r"\b(skipped|expected failures|unexpected successes)=", stderr):
                     excerpt = _format_failure_excerpt(stdout, stderr)
                     msg = (
                         f"invariant {inv['id']}: bound test '{target}' did not produce a clean passing outcome "
                         f"(skipped/expectedFailure cannot clear verification) [{cmd_display}]"
                     )
+                    if excerpt:
+                        msg += f"\n{excerpt}"
+                    errors.append(msg)
+                elif proc.returncode != 0 or "Ran 0 tests" in stderr:
+                    excerpt = _format_failure_excerpt(stdout, stderr)
+                    msg = f"invariant {inv['id']}: bound test '{target}' failed or ran 0 tests [{cmd_display}]"
                     if excerpt:
                         msg += f"\n{excerpt}"
                     errors.append(msg)
@@ -601,6 +757,7 @@ def create_invariant(
     verify: list[str] | None = None,
     summary: str = "",
     status: str = "draft",
+    verify_cwd: str | None = None,
 ) -> Path:
     """Scaffold a new batten/invariants/<domain>/<slug>.md file without overwriting existing invariants."""
     if not INTENT_ID_RE.match(inv_id):
@@ -629,6 +786,8 @@ def create_invariant(
     ]
     for g in applies_to:
         lines.append(f"  - {g}")
+    if verify_cwd:
+        lines.append(f'verify_cwd: "{verify_cwd}"')
     lines.append("verify:")
     for v in (verify or []):
         lines.append(f"  - {v}")

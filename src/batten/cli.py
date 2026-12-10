@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from .intent import (
     create_invariant,
     format_context_markdown,
     load_invariants,
+    normalize_diff_ref,
     resolve_context_invariants,
     supersede_invariant,
     validate_diff_ref,
@@ -47,15 +49,29 @@ def _detect_preset(root: Path) -> str:
     return "generic"
 
 
-def _normalize_scope(raw: str | None) -> str | None:
-    if not raw:
-        return None
-    cleaned = Path(raw.strip()).as_posix().strip("/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    if not cleaned or cleaned == ".":
-        return None
-    return cleaned
+def _resolve_init_scope(root: Path, raw: str | None) -> tuple[str | None, str | None]:
+    if raw is None:
+        return None, None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None, "invalid --scope: must be a non-empty relative directory inside the repository"
+    p = Path(cleaned)
+    if p.is_absolute():
+        return None, f"invalid --scope '{raw}': must be a relative path inside the repository"
+    target = root / p
+    cur = root
+    for part in p.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None, f"invalid --scope '{raw}': symlinked path/ancestor forbidden"
+    try:
+        resolved = target.resolve()
+        rel = resolved.relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return None, f"invalid --scope '{raw}': path escapes repository root"
+    if not target.is_dir():
+        return None, f"invalid --scope '{raw}': directory does not exist"
+    return (None if rel in ("", ".") else rel), None
 
 
 def _apply_init_preset(root: Path, preset: str, created: list[str], scope: str | None = None) -> None:
@@ -103,14 +119,25 @@ def _apply_init_preset(root: Path, preset: str, created: list[str], scope: str |
             ("tests.cargo-test", ["src/**/*.rs", "Cargo.toml"], ["cmd: cargo test"], "Cargo test suite must pass cleanly."),
         ],
     }
+    scope_slug = re.sub(r"[^a-z0-9]+", "-", scope.lower()).strip("-") if scope else ""
     for inv_id, applies, verify, summary in preset_invariants.get(preset, []):
-        scoped_applies = [f"{scope}/{g}" for g in applies] if scope else applies
-        scoped_verify = [
-            f"cmd: cd {scope} && {v[4:].strip()}" if (scope and v.startswith("cmd:")) else v
-            for v in verify
-        ]
+        if scope:
+            domain, slug = inv_id.split(".", 1)
+            effective_id = f"{domain}.{scope_slug or 'pkg'}-{slug}"
+            scoped_applies = [f"{scope}/{g}" for g in applies]
+        else:
+            effective_id = inv_id
+            scoped_applies = applies
         try:
-            p = create_invariant(root, inv_id=inv_id, applies_to=scoped_applies, verify=scoped_verify, summary=summary, status="draft")
+            p = create_invariant(
+                root,
+                inv_id=effective_id,
+                applies_to=scoped_applies,
+                verify=verify,
+                summary=summary,
+                status="draft",
+                verify_cwd=scope,
+            )
             created.append(p.relative_to(root).as_posix())
         except FileExistsError:
             pass
@@ -118,6 +145,11 @@ def _apply_init_preset(root: Path, preset: str, created: list[str], scope: str |
 
 def cmd_init(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
+    scope, scope_err = _resolve_init_scope(root, getattr(args, "scope", None))
+    if scope_err:
+        print(f"✗ {scope_err}", file=sys.stderr)
+        return 1
+
     agents_src = root / "AGENTS.src.md"
     agents_md = root / "AGENTS.md"
     created: list[str] = []
@@ -166,9 +198,8 @@ def cmd_init(args: argparse.Namespace) -> int:
             created.append(".junie/guidelines.md")
 
     preset = getattr(args, "preset", None)
-    scope = _normalize_scope(getattr(args, "scope", None))
     if preset:
-        detect_dir = (root / scope) if (scope and (root / scope).is_dir()) else root
+        detect_dir = (root / scope) if scope else root
         resolved_preset = _detect_preset(detect_dir) if preset == "auto" else preset
         _apply_init_preset(root, resolved_preset, created, scope=scope)
 
@@ -215,14 +246,26 @@ def cmd_hook(args: argparse.Namespace) -> int:
     return rc
 
 
+def _escape_github_data(value: str) -> str:
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_github_property(value: str) -> str:
+    return _escape_github_data(value).replace(":", "%3A").replace(",", "%2C")
+
+
 def cmd_context(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    if args.diff is not None and args.diff.strip():
-        diff_err = validate_diff_ref(root, args.diff)
+    norm_diff, norm_err = normalize_diff_ref(args.diff)
+    if norm_err:
+        print(f"✗ {norm_err}", file=sys.stderr)
+        return 1
+    if norm_diff is not None:
+        diff_err = validate_diff_ref(root, norm_diff)
         if diff_err:
             print(f"✗ {diff_err}", file=sys.stderr)
             return 1
-    paths, matched = resolve_context_invariants(root, paths=args.paths or None, diff_ref=args.diff)
+    paths, matched = resolve_context_invariants(root, paths=args.paths or None, diff_ref=norm_diff)
     if args.prime:
         status = inspect_repo_status(root)
         cont_path = root / ".agent" / "CONTINUITY.md"
@@ -307,7 +350,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     out_fmt = getattr(args, "output_format", "text")
     if out_fmt == "github":
         for e in errors:
-            print(f"::error::{e.replace(chr(10), '%0A')}")
+            print(f"::error::{_escape_github_data(e)}")
         return 1 if errors else 0
 
     for n in notes:
@@ -331,9 +374,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
     out_fmt = getattr(args, "output_format", "text")
     if out_fmt == "github":
         for w in warnings:
-            print(f"::warning file={w.get('file', '')},line={w.get('line', 1)}::{w.get('rule_id', 'BATTEN')}: {w['message']}")
+            wf = _escape_github_property(str(w.get("file", "")))
+            wmsg = _escape_github_data(f"{w.get('rule_id', 'BATTEN')}: {w['message']}")
+            print(f"::warning file={wf},line={w.get('line', 1)}::{wmsg}")
         for f in errors:
-            print(f"::error file={f.get('file', '')},line={f.get('line', 1)}::{f.get('rule_id', 'BATTEN')}: {f['message']}")
+            ef = _escape_github_property(str(f.get("file", "")))
+            emsg = _escape_github_data(f"{f.get('rule_id', 'BATTEN')}: {f['message']}")
+            print(f"::error file={ef},line={f.get('line', 1)}::{emsg}")
         return 1 if errors else 0
     for w in warnings:
         print(f"⚠ {w['message']}", file=sys.stderr)

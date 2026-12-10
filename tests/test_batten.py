@@ -1493,7 +1493,7 @@ class TestBattenV6(unittest.TestCase):
             self.assertTrue(any("exceeds hard budget" in e for e in lock_errs))
             self.assertFalse(lock_path.exists())
 
-        # 6. batten init --preset auto --scope <pkg> detects subpackage stack & scopes globs
+        # 6. batten init --preset auto --scope <pkg> validates scope, qualifies IDs, uses verify_cwd
         with tempfile.TemporaryDirectory() as td:
             r = Path(td)
             (r / "package.json").write_text('{"name": "monorepo-root"}\n', encoding="utf-8")
@@ -1509,11 +1509,91 @@ class TestBattenV6(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(proc_init.returncode, 0, proc_init.stderr)
-            inv_file = r / "batten" / "invariants" / "ui" / "typecheck.md"
+            inv_file = r / "batten" / "invariants" / "ui" / "apps-mobile-typecheck.md"
             self.assertTrue(inv_file.exists())
             inv_text = inv_file.read_text(encoding="utf-8")
             self.assertIn("apps/mobile/app/**/*.tsx", inv_text)
-            self.assertIn("cmd: cd apps/mobile && npx tsc --noEmit", inv_text)
+            self.assertIn('verify_cwd: "apps/mobile"', inv_text)
+            self.assertNotIn("cd apps/mobile", inv_text)
+
+            # Same-stack packages get distinct IDs; spaces in scope work safely via verify_cwd
+            for pkg_name in ("apps/one", "apps/two", "apps/my app"):
+                pdir = r / pkg_name
+                pdir.mkdir(parents=True)
+                (pdir / "package.json").write_text('{"name": "pkg"}\n', encoding="utf-8")
+                proc_pkg = subprocess.run(
+                    [sys.executable, str(REPO_ROOT / "bin" / "batten"), "--root", str(r), "init", "--preset", "auto", "--scope", pkg_name],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(proc_pkg.returncode, 0, proc_pkg.stderr)
+            self.assertTrue((r / "batten" / "invariants" / "build" / "apps-one-typecheck.md").exists())
+            self.assertTrue((r / "batten" / "invariants" / "build" / "apps-two-typecheck.md").exists())
+            self.assertTrue((r / "batten" / "invariants" / "build" / "apps-my-app-typecheck.md").exists())
+
+            # Nonexistent and escaping scopes fail before writing any files
+            r_bad = Path(td) / "fresh-bad"
+            r_bad.mkdir()
+            for bad_scope in ("../outside", "apps/does-not-exist"):
+                proc_bad_scope = subprocess.run(
+                    [sys.executable, str(REPO_ROOT / "bin" / "batten"), "--root", str(r_bad), "init", "--preset", "auto", "--scope", bad_scope],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(proc_bad_scope.returncode, 1)
+                self.assertFalse((r_bad / "AGENTS.src.md").exists())
+
+        # 7. Exact Python unittest resolution: comment mention + substring sibling MUST NOT pass
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "src").mkdir()
+            (r / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+            (r / "tests").mkdir()
+            (r / "tests" / "test_sample.py").write_text(
+                "import unittest\n# test_missing\nclass T(unittest.TestCase):\n    def test_missing_extra(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            intent.create_invariant(
+                r,
+                inv_id="exact.missing",
+                applies_to=["src/*.py"],
+                verify=["tests/test_sample.py::test_missing"],
+                summary="Exact test must exist.",
+                status="active",
+            )
+            chk_errs = intent.check_invariants(r)
+            self.assertTrue(any("not found" in e for e in chk_errs), chk_errs)
+            ver_errs, ver_run = intent.run_bound_invariant_verifiers_detailed(r)
+            self.assertEqual(ver_run, 0)
+            self.assertTrue(any("not found" in e for e in ver_errs), ver_errs)
+
+        # 8. batten lock delegates to check_skills (rejects unknown key / missing SKILL.md)
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            sdir = r / "skills" / "bad"
+            sdir.mkdir(parents=True)
+            (sdir / "SKILL.md").write_text("---\nname: bad\ndescription: x\nunknown_key: 1\n---\nBody\n", encoding="utf-8")
+            lock_path, _, lock_errs = skills.generate_skills_lock(r)
+            self.assertTrue(any("unknown top-level frontmatter key" in e for e in lock_errs))
+            self.assertFalse(lock_path.exists())
+
+        # 9. Blank diff, blob diff ref, empty HEAD diff, stderr priority, and GitHub annotation escaping
+        mcp_blank = mcp_server.handle_mcp_request(
+            REPO_ROOT,
+            {"jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": {"name": "batten_check", "arguments": {"diff": "   "}}},
+        )
+        self.assertTrue(mcp_blank["result"]["isError"])
+        self.assertIsNotNone(intent.validate_diff_ref(REPO_ROOT, "HEAD:README.md"))
+        _, empty_diff_matched = intent.resolve_context_invariants(REPO_ROOT, diff_ref="HEAD")
+        self.assertEqual(empty_diff_matched, [])
+        excerpt = intent._format_failure_excerpt("FILLER\n" * 50000, "REAL_STDERR_CAUSE\n")
+        self.assertIn("REAL_STDERR_CAUSE", excerpt)
+        from batten import cli
+        self.assertEqual(cli._escape_github_data("100% ok\nline2"), "100%25 ok%0Aline2")
 
 
 if __name__ == "__main__":

@@ -49,11 +49,15 @@ batten audit
 
 ### Stage 1: Advisory mode (first 3–5 PRs)
 
-Run Batten in CI with `continue-on-error: true` while you add your initial invariants and lock existing skills:
+Run Batten in CI with `continue-on-error: true` while you add your initial invariants and lock existing skills (`fetch-depth: 0` ensures `origin/main` is available for `--diff`):
 
 ```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+
 - name: Batten checks (advisory)
-  uses: anujsharma2610/batten@v1
+  uses: anujsharma2610/batten@v1.2.0
   continue-on-error: true
   with:
     diff_base: origin/main
@@ -67,7 +71,7 @@ Remove `continue-on-error: true` once green. Every PR is now checked for:
 - Bound `verify:` tests executing cleanly (skipped or `@unittest.expectedFailure` tests fail closed)
 - Closed skill inventory matching `.batten/skill-policy.json`
 - Static security and prompt-injection scan across skills, hooks, and context docs
-- No weakened or deleted tests in the PR diff (`--diff`)
+- Test-skipping anti-patterns (`.skip`/`.only`/`@ts-ignore`) and net assertion drops in the PR diff (`--diff`)
 
 ## 4. High-Risk PRs: Process-Isolated Signed Evidence
 

@@ -2,6 +2,21 @@
 
 All notable changes to Batten are documented in this file.
 
+## [1.2.0] - 2026-12-11
+
+Tightened executable invariant verification, unified CLI/MCP check and scope semantics, aligned skill lock validation, added monorepo package scoping, and cut static check latency by >2×.
+
+### Added
+- **GitHub Action executable invariants (`action.yml`):** Enabled `verify_invariants` (`"true"` default), `output_format` (`"github"` default), Marketplace `branding`, strict boolean input validation, and cross-platform Python 3.10+ detection.
+- **Exact Python test resolution & `verify_cwd`:** Bound `file.py::symbol` verifiers now resolve exact AST test definitions (rejecting comments, substring `-k` matches, and ambiguous names) and run via a targeted unittest loader; invariants support an optional repo-contained `verify_cwd` field so monorepo commands never interpolate paths into shells.
+- **Monorepo package scoping (`batten init --preset auto --scope <pkg>`):** Validates package directory containment upfront, detects subpackage stacks, generates collision-free package-qualified invariant IDs, and sets `verify_cwd` safely.
+- **Directory-scoped `batten context` & shared `run_check_suite()`:** Both CLI and MCP share check orchestration, commit-ref `--diff` validation, unified repo-containment/symlink rules, and full GitHub Actions annotation escaping.
+
+### Changed
+- **`batten lock` / `batten check` parity:** `generate_skills_lock()` now delegates directly to `check_skills()` so invalid frontmatter, missing `SKILL.md`, or budget violations (>25 skills / >8,000 chars) fail fast without modifying `.batten/skill-policy.json`.
+- **Single-walk `check_invariants`:** Consolidated double `os.walk` traversal with `@functools.lru_cache` glob compilation (~2.2× faster static check on 5,000-file / 50-invariant repos).
+- **Stderr-prioritized verifier failure excerpts:** Bound verifier diagnostics preserve stderr errors ahead of stdout filler and display the actual executable invoked.
+
 ## [1.1.0] - 2026-12-10
 
 Workplace harness parity, `pre_write` built-in guards, zero-friction onboarding, and a zero-dependency stdio MCP server completing the AAIF Trifecta (`AGENTS.md` + `SKILL.md` + `MCP`).
