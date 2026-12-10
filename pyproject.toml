@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "batten"
-version = "1.2.1"
+version = "1.3.0"
 description = "Zero-dependency CLI for agent skill policies, executable repo invariants, portable safety hooks, and fail-closed PR verification"
 readme = "README.md"
 license = "MIT"

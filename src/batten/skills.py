@@ -9,6 +9,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .config import load_batten_config
+
 ALLOWED_SKILL_KEYS = {
     "name",
     "description",
@@ -192,7 +194,8 @@ def discover_skill_dirs(root: Path) -> list[Path]:
 
 
 def check_skills(root: Path) -> tuple[list[str], list[str]]:
-    errors: list[str] = []
+    config, cfg_errs = load_batten_config(root)
+    errors: list[str] = list(cfg_errs)
     warnings: list[str] = []
     discovered: list[tuple[Path, dict[str, Any]]] = []
     seen_names: dict[str, Path] = {}
@@ -250,13 +253,15 @@ def check_skills(root: Path) -> tuple[list[str], list[str]]:
 
         discovered.append((sfile, fm))
 
-    if len(discovered) > MAX_ACTIVE_SKILLS:
-        errors.append(f"active skill count {len(discovered)} exceeds hard budget of {MAX_ACTIVE_SKILLS}")
+    max_skills = config["max_active_skills"]
+    max_meta_chars = config["max_skill_meta_chars"]
+    if len(discovered) > max_skills:
+        errors.append(f"active skill count {len(discovered)} exceeds hard budget of {max_skills}")
 
     total_meta_chars = sum(len(str(fm.get("name", ""))) + len(str(fm.get("description", ""))) for _, fm in discovered)
-    if total_meta_chars > MAX_SKILL_META_CHARS:
+    if total_meta_chars > max_meta_chars:
         errors.append(
-            f"aggregate skill metadata {total_meta_chars} chars exceeds 8,000-char Level 1 truncation budget"
+            f"aggregate skill metadata {total_meta_chars} chars exceeds {max_meta_chars:,}-char Level 1 truncation budget"
         )
     return errors, warnings
 
@@ -451,3 +456,173 @@ def generate_skills_lock(root: Path, source_label: str = "local", out_path: Path
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path.write_text(json.dumps({"version": 1, "skills": skills_map}, indent=2) + "\n", encoding="utf-8")
     return lock_path, len(skills_map), errors
+
+
+def _git_tracked_file_set(root: Path) -> set[str] | None:
+    """Return set of repo-relative git-tracked POSIX paths, or None if not in a Git work tree."""
+    try:
+        chk = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    if chk.returncode != 0 or chk.stdout.strip() != "true":
+        return None
+    p = subprocess.run(["git", "ls-files", "-z"], cwd=str(root), capture_output=True)
+    if p.returncode != 0:
+        return None
+    return {chunk.decode("utf-8", errors="surrogateescape") for chunk in p.stdout.split(b"\x00") if chunk}
+
+
+def build_skills_report(root: Path) -> dict[str, Any]:
+    """Read-only inventory of discovered skills using the exact discovery model of check/lock/pack."""
+    config, cfg_errs = load_batten_config(root)
+    tracked_files = _git_tracked_file_set(root)
+    lock_path, policy_data, policy_kind, policy_errs = load_skill_policy(root)
+
+    ext_lock_names: set[str] = set()
+    ext_lock_paths: set[str] = set()
+    ext_lock_file = root / "skills-lock.json"
+    if ext_lock_file.is_file() and not ext_lock_file.is_symlink():
+        try:
+            ext_raw = json.loads(ext_lock_file.read_text(encoding="utf-8"))
+            if isinstance(ext_raw, dict) and is_external_skills_lock(ext_raw):
+                for k, v in ext_raw.get("skills", {}).items():
+                    ext_lock_names.add(str(k))
+                    if isinstance(v, dict) and isinstance(v.get("skillPath"), str):
+                        ext_lock_paths.add(v["skillPath"].lstrip("./"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+
+    batten_locked_by_path: dict[str, dict[str, Any]] = {}
+    if policy_kind == "batten" and isinstance(policy_data, dict):
+        for entry in policy_data.get("skills", {}).values():
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                batten_locked_by_path[entry["path"].lstrip("./")] = entry
+
+    items: list[dict[str, Any]] = []
+    total_meta_chars = 0
+    tracked_count = 0
+    untracked_count = 0
+
+    for child in discover_skill_dirs(root):
+        rel = child.relative_to(root).as_posix()
+        item_errs: list[str] = []
+        item_warns: list[str] = []
+        name = ""
+        meta_chars = 0
+
+        if has_symlink_ancestor(child, root):
+            item_errs.append("symlinked directory or ancestor forbidden")
+            git_tracked: bool | None = None if tracked_files is None else False
+        else:
+            sfile = child / "SKILL.md"
+            rel_sfile = f"{rel}/SKILL.md"
+            git_tracked = None if tracked_files is None else (rel_sfile in tracked_files)
+            if not sfile.exists():
+                item_errs.append("missing SKILL.md")
+            else:
+                fm, fm_errs = parse_skill_frontmatter(sfile)
+                item_errs.extend(fm_errs)
+                if fm is not None:
+                    name = str(fm.get("name", ""))
+                    desc = str(fm.get("description", ""))
+                    meta_chars = len(name) + len(desc)
+                    total_meta_chars += meta_chars
+                    unknown = set(fm.keys()) - ALLOWED_SKILL_KEYS - ECOSYSTEM_SKILL_KEYS
+                    if unknown:
+                        item_errs.append(f"unknown frontmatter key(s): {sorted(unknown)}")
+                    eco_keys = sorted(set(fm.keys()) & ECOSYSTEM_SKILL_KEYS)
+                    if eco_keys:
+                        item_warns.append(f"ecosystem frontmatter key(s): {eco_keys}")
+                    if not name or not SKILL_NAME_RE.match(name) or len(name) > 64:
+                        item_errs.append(f"invalid name {name!r}")
+                    elif name != child.name:
+                        item_errs.append(f"name {name!r} does not match dir {child.name!r}")
+                    if not desc or len(desc) > 1024:
+                        item_errs.append("description missing or > 1024 chars")
+
+        if git_tracked is True:
+            tracked_count += 1
+        elif git_tracked is False:
+            untracked_count += 1
+
+        in_external_lock = (child.name in ext_lock_names) or (name in ext_lock_names) or (rel in ext_lock_paths)
+
+        if policy_errs:
+            lock_status = "invalid_policy"
+        elif policy_kind != "batten":
+            lock_status = "no_batten_lock"
+        elif rel not in batten_locked_by_path:
+            lock_status = "unapproved"
+        else:
+            actual_hash, hash_errs = compute_dir_sha256(child)
+            if hash_errs or not actual_hash or actual_hash != batten_locked_by_path[rel].get("sha256"):
+                lock_status = "hash_mismatch"
+            else:
+                lock_status = "locked"
+
+        items.append(
+            {
+                "name": name or child.name,
+                "dir_name": child.name,
+                "path": rel,
+                "meta_chars": meta_chars,
+                "git_tracked": git_tracked,
+                "in_external_lock": in_external_lock,
+                "batten_lock_status": lock_status,
+                "valid": len(item_errs) == 0,
+                "errors": item_errs,
+                "warnings": item_warns,
+            }
+        )
+
+    items.sort(key=lambda x: (-int(x["meta_chars"]), x["path"]))
+    max_skills = config["max_active_skills"]
+    max_meta_chars = config["max_skill_meta_chars"]
+    return {
+        "total_skills": len(items),
+        "tracked_skills": tracked_count if tracked_files is not None else None,
+        "untracked_skills": untracked_count if tracked_files is not None else None,
+        "total_meta_chars": total_meta_chars,
+        "max_active_skills": max_skills,
+        "max_skill_meta_chars": max_meta_chars,
+        "over_skill_budget": len(items) > max_skills,
+        "over_meta_budget": total_meta_chars > max_meta_chars,
+        "policy_kind": policy_kind,
+        "policy_path": lock_path.relative_to(root).as_posix() if lock_path is not None else None,
+        "policy_errors": policy_errs,
+        "config_errors": cfg_errs,
+        "skills": items,
+    }
+
+
+def format_skills_report_terminal(report: dict[str, Any]) -> str:
+    lines = [
+        "Batten Skills Report",
+        f"  Skills: {report['total_skills']} / {report['max_active_skills']} budget"
+        + (
+            f" ({report['tracked_skills']} tracked, {report['untracked_skills']} untracked)"
+            if report["tracked_skills"] is not None
+            else ""
+        ),
+        f"  Metadata: {report['total_meta_chars']:,} / {report['max_skill_meta_chars']:,} chars",
+        f"  Policy: {report['policy_kind'] or 'none'} ({report['policy_path'] or 'not found'})",
+    ]
+    for err in report.get("config_errors", []):
+        lines.append(f"  ✗ config: {err}")
+    for err in report.get("policy_errors", []):
+        lines.append(f"  ✗ policy: {err}")
+    if report["skills"]:
+        lines.append("  Top skills by metadata size:")
+        for item in report["skills"]:
+            trk = "tracked" if item["git_tracked"] is True else ("untracked" if item["git_tracked"] is False else "n/a")
+            ext = "ext-lock" if item["in_external_lock"] else "-"
+            flag = "✓" if item["valid"] else "✗"
+            lines.append(
+                f"    {flag} {item['path']} ({item['meta_chars']} chars | {trk} | {ext} | {item['batten_lock_status']})"
+            )
+    return "\n".join(lines)

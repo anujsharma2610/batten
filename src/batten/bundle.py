@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 MODULE_ORDER = [
+    "config.py",
     "context.py",
     "llp_design.py",
     "intent.py",

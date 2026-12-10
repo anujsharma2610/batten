@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import ast
 import functools
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +25,10 @@ MD_ANCHOR_RE = re.compile(
     r"<!--\s*" + re.escape(_BATTEN_TAG) + r"\s+(\S+?)\s*-->"
 )
 INTENT_SOURCE_EXTS = {".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".sh", ".swift", ".kt"}
-INTENT_SKIP_DIRS = {".git", "node_modules", "dist", "build", "__pycache__", ".venv", "venv"}
+INTENT_SKIP_DIRS = {
+    ".git", "node_modules", "dist", "build", "__pycache__", ".venv", "venv",
+    "Pods", ".expo", ".next", ".turbo", ".gradle", ".cache", "coverage", "DerivedData",
+}
 MAX_INTENT_SCAN_BYTES = 2_000_000
 
 
@@ -378,9 +383,112 @@ def _collect_file_anchors(fp: Path, content: str) -> list[tuple[int, str]]:
     return found
 
 
-def check_invariants(root: Path) -> list[str]:
+def _collect_working_tree_files(root: Path) -> tuple[list[str], list[str], bool]:
+    """Return (all_regular_files, untracked_regular_files, used_git) excluding symlinks & nested Batten corpora."""
+    try:
+        chk = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        chk = None
+    if chk is not None and chk.returncode == 0 and chk.stdout.strip() == "true":
+        p_all = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=str(root),
+            capture_output=True,
+        )
+        p_untracked = subprocess.run(
+            ["git", "ls-files", "-z", "--others", "--exclude-standard"],
+            cwd=str(root),
+            capture_output=True,
+        )
+        if p_all.returncode == 0 and p_untracked.returncode == 0:
+            root_str = str(root)
+            dir_bad_cache: dict[str, bool] = {}
+
+            def _dir_is_excluded(rel_dir: str) -> bool:
+                if not rel_dir:
+                    return False
+                cached = dir_bad_cache.get(rel_dir)
+                if cached is not None:
+                    return cached
+                parent, _, _ = rel_dir.rpartition("/")
+                if parent and _dir_is_excluded(parent):
+                    dir_bad_cache[rel_dir] = True
+                    return True
+                full_dir = os.path.join(root_str, rel_dir)
+                bad = os.path.islink(full_dir) or os.path.isdir(os.path.join(full_dir, "batten", "invariants"))
+                dir_bad_cache[rel_dir] = bad
+                return bad
+
+            def _filter_paths(raw: bytes) -> list[str]:
+                out: list[str] = []
+                seen: set[str] = set()
+                for chunk in raw.split(b"\x00"):
+                    if not chunk:
+                        continue
+                    rel = chunk.decode("utf-8", errors="surrogateescape")
+                    if rel in seen:
+                        continue
+                    seen.add(rel)
+                    parent, _, _ = rel.rpartition("/")
+                    if parent and _dir_is_excluded(parent):
+                        continue
+                    full_path = os.path.join(root_str, rel)
+                    if os.path.islink(full_path) or not os.path.isfile(full_path):
+                        continue
+                    out.append(rel)
+                return out
+
+            return _filter_paths(p_all.stdout), _filter_paths(p_untracked.stdout), True
+
+    all_walk = _iter_repo_files(root)
+    return all_walk, all_walk, False
+
+
+def _git_anchor_candidates(root: Path, all_files: list[str], untracked_files: list[str], used_git: bool) -> list[str]:
+    """Return repo-relative source/Markdown paths that may contain @batten anchors."""
+    if used_git:
+        try:
+            gp = subprocess.run(
+                ["git", "grep", "-Ilz", "--fixed-strings", _BATTEN_TAG],
+                cwd=str(root),
+                capture_output=True,
+            )
+        except OSError:
+            gp = None
+        if gp is not None and gp.returncode in (0, 1):
+            candidates: list[str] = []
+            seen: set[str] = set()
+            if gp.returncode == 0:
+                for chunk in gp.stdout.split(b"\x00"):
+                    if not chunk:
+                        continue
+                    rel = chunk.decode("utf-8", errors="surrogateescape")
+                    if rel not in seen:
+                        seen.add(rel)
+                        candidates.append(rel)
+            for rel in untracked_files:
+                if rel not in seen:
+                    seen.add(rel)
+                    candidates.append(rel)
+            return candidates
+    return all_files
+
+
+def check_invariants(
+    root: Path,
+    preloaded: tuple[dict[str, dict[str, Any]], list[str]] | None = None,
+) -> list[str]:
     """Validate batten/invariants/, superseded_by chains, rotted applies_to globs, verify: sensors, and @batten#anchor links."""
-    invariants, errors = load_invariants(root)
+    if preloaded is not None:
+        invariants, load_errs = preloaded
+        errors = list(load_errs)
+    else:
+        invariants, errors = load_invariants(root)
 
     # 1. Validate superseded_by chains, bound verify targets, and pre-compile active applies_to globs
     unmatched_globs: list[tuple[dict[str, Any], str, re.Pattern[str]]] = []
@@ -415,68 +523,65 @@ def check_invariants(root: Path) -> list[str]:
         for g in inv["applies_to"]:
             unmatched_globs.append((inv, g, _glob_to_regex(g)))
 
-    # 2. Single-pass repo walk: match applies_to globs AND scan source/Markdown files for @batten anchors
-    root_str = str(root)
-    for dirpath, dirnames, filenames in os.walk(root_str):
-        dp = Path(dirpath)
-        dirnames[:] = [d for d in dirnames if d not in INTENT_SKIP_DIRS]
-        if _is_nested_batten_root(dp, root):
-            dirnames[:] = []
+    # 2. Working-tree file set (Git fast-path preserving untracked files, symlinks, and nested corpora; pruned walk fallback)
+    all_files, untracked_files, used_git = _collect_working_tree_files(root)
+    all_files_set = set(all_files)
+    if unmatched_globs:
+        for rel in all_files:
+            norm_rel = _strip_dot_slash(rel)
+            unmatched_globs = [item for item in unmatched_globs if not item[2].match(norm_rel)]
+            if not unmatched_globs:
+                break
+
+    # 3. Scan anchor candidates with authoritative Batten parser, fence mask, and size cap
+    for rel in _git_anchor_candidates(root, all_files, untracked_files, used_git):
+        if rel not in all_files_set:
             continue
-        rel_dir = os.path.relpath(dirpath, root_str)
-        rel_prefix = "" if rel_dir == "." else rel_dir.replace(os.sep, "/") + "/"
-        for fn in filenames:
-            fp = dp / fn
-            if fp.is_symlink():
+        ext = os.path.splitext(rel)[1]
+        if ext not in INTENT_SOURCE_EXTS and ext.lower() != ".md":
+            continue
+        fp = root / rel
+        try:
+            if fp.stat().st_size > MAX_INTENT_SCAN_BYTES:
                 continue
-            rel = rel_prefix + fn
-            if unmatched_globs:
-                norm_rel = _strip_dot_slash(rel)
-                unmatched_globs = [item for item in unmatched_globs if not item[2].match(norm_rel)]
-            ext = os.path.splitext(fn)[1]
-            if ext not in INTENT_SOURCE_EXTS and ext.lower() != ".md":
+            raw_text = fp.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if _BATTEN_TAG not in raw_text:
+            continue
+        content = normalize_text(raw_text)
+        for lineno, token in _collect_file_anchors(fp, content):
+            ref_id, sep, heading_slug = token.partition("#")
+            where = f"{rel}:{lineno}"
+            if sep and not heading_slug:
+                errors.append(
+                    f"{where}: malformed @batten target '{token}' (empty '#heading' anchor)."
+                )
                 continue
-            try:
-                if fp.stat().st_size > MAX_INTENT_SCAN_BYTES:
-                    continue
-                raw_text = fp.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
+            if not INTENT_ID_RE.match(ref_id):
+                errors.append(
+                    f"{where}: malformed @batten target '{token}' (expected domain.slug[#heading])."
+                )
                 continue
-            if _BATTEN_TAG not in raw_text:
+            if ref_id not in invariants:
+                errors.append(
+                    f"{where}: broken @batten {ref_id} (no invariant with id '{ref_id}' under batten/invariants/). Fix: create batten/invariants/... or update the anchor."
+                )
                 continue
-            content = normalize_text(raw_text)
-            for lineno, token in _collect_file_anchors(fp, content):
-                ref_id, sep, heading_slug = token.partition("#")
-                where = f"{rel}:{lineno}"
-                if sep and not heading_slug:
-                    errors.append(
-                        f"{where}: malformed @batten target '{token}' (empty '#heading' anchor)."
-                    )
-                    continue
-                if not INTENT_ID_RE.match(ref_id):
-                    errors.append(
-                        f"{where}: malformed @batten target '{token}' (expected domain.slug[#heading])."
-                    )
-                    continue
-                if ref_id not in invariants:
-                    errors.append(
-                        f"{where}: broken @batten {ref_id} (no invariant with id '{ref_id}' under batten/invariants/). Fix: create batten/invariants/... or update the anchor."
-                    )
-                    continue
-                target_inv = invariants[ref_id]
-                if target_inv["status"] == "superseded":
-                    rep = target_inv.get("superseded_by") or "replacement"
-                    errors.append(
-                        f"{where}: @batten {ref_id} points to superseded invariant ({target_inv['file']}). Fix: migrate anchor to @batten {rep}."
-                    )
-                elif target_inv["status"] == "deprecated":
-                    errors.append(
-                        f"{where}: @batten {ref_id} points to deprecated invariant ({target_inv['file']})."
-                    )
-                elif heading_slug and heading_slug not in set(target_inv.get("anchors", [])):
-                    errors.append(
-                        f"{where}: broken @batten {ref_id}#{heading_slug} (heading '#{heading_slug}' not found in {target_inv['file']})."
-                    )
+            target_inv = invariants[ref_id]
+            if target_inv["status"] == "superseded":
+                rep = target_inv.get("superseded_by") or "replacement"
+                errors.append(
+                    f"{where}: @batten {ref_id} points to superseded invariant ({target_inv['file']}). Fix: migrate anchor to @batten {rep}."
+                )
+            elif target_inv["status"] == "deprecated":
+                errors.append(
+                    f"{where}: @batten {ref_id} points to deprecated invariant ({target_inv['file']})."
+                )
+            elif heading_slug and heading_slug not in set(target_inv.get("anchors", [])):
+                errors.append(
+                    f"{where}: broken @batten {ref_id}#{heading_slug} (heading '#{heading_slug}' not found in {target_inv['file']})."
+                )
 
     for inv, g, _ in unmatched_globs:
         errors.append(
@@ -498,34 +603,156 @@ def normalize_diff_ref(diff_ref: Any) -> tuple[str | None, str | None]:
     return cleaned, None
 
 
-def validate_diff_ref(root: Path, diff_ref: str) -> str | None:
-    """Verify that diff_ref resolves to a valid Git commit before running diff-scoped checks."""
-    cleaned, norm_err = normalize_diff_ref(diff_ref)
-    if norm_err or not cleaned:
-        return norm_err or "invalid --diff ref"
-    proc = subprocess.run(
-        ["git", "rev-parse", "--verify", f"{cleaned}^{{commit}}"],
-        cwd=str(root),
-        capture_output=True,
-        text=True,
+def _parse_git_name_status_z(raw: bytes) -> tuple[list[str], list[str], list[str], list[dict[str, str]], list[str]]:
+    """Parse `git diff --name-status -z` into (added, modified, deleted, renamed, all_changed)."""
+    tokens = [t.decode("utf-8", errors="surrogateescape") for t in raw.split(b"\x00") if t]
+    added: list[str] = []
+    modified: list[str] = []
+    deleted: list[str] = []
+    renamed: list[dict[str, str]] = []
+    all_changed: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        status = tokens[i]
+        i += 1
+        code = status[:1]
+        if code in ("R", "C") and i + 1 < n:
+            old_p, new_p = tokens[i], tokens[i + 1]
+            i += 2
+            if code == "R":
+                renamed.append({"from": old_p, "to": new_p})
+                all_changed.extend([old_p, new_p])
+            else:
+                added.append(new_p)
+                all_changed.append(new_p)
+        elif i < n:
+            p = tokens[i]
+            i += 1
+            if code == "A":
+                added.append(p)
+            elif code == "D":
+                deleted.append(p)
+            else:
+                modified.append(p)
+            all_changed.append(p)
+    return sorted(set(added)), sorted(set(modified)), sorted(set(deleted)), renamed, sorted(set(all_changed))
+
+
+def resolve_git_changeset(root: Path, diff_ref: str | None) -> tuple[dict[str, Any], str | None]:
+    """Resolve explicit base/merge-base/head changeset with fail-closed Git error propagation."""
+    if diff_ref is not None:
+        cleaned, norm_err = normalize_diff_ref(diff_ref)
+        if norm_err or not cleaned:
+            return {}, norm_err or "invalid --diff ref"
+        try:
+            p_base = subprocess.run(
+                ["git", "rev-parse", "--verify", f"{cleaned}^{{commit}}"],
+                cwd=str(root), capture_output=True, text=True,
+            )
+            if p_base.returncode != 0:
+                detail = (p_base.stderr or p_base.stdout or "invalid commit revision").strip()
+                return {}, f"invalid --diff ref '{cleaned}': {detail}"
+            base_sha = p_base.stdout.strip()
+            p_head = subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+                cwd=str(root), capture_output=True, text=True,
+            )
+            if p_head.returncode != 0:
+                detail = (p_head.stderr or p_head.stdout or "HEAD is not a valid commit").strip()
+                return {}, f"invalid --diff ref '{cleaned}': {detail}"
+            head_sha = p_head.stdout.strip()
+            p_mb = subprocess.run(
+                ["git", "merge-base", base_sha, head_sha],
+                cwd=str(root), capture_output=True, text=True,
+            )
+            if p_mb.returncode != 0 or not p_mb.stdout.strip():
+                return {}, f"invalid --diff ref '{cleaned}': no common merge base with HEAD"
+            merge_base_sha = p_mb.stdout.strip()
+            p_diff = subprocess.run(
+                ["git", "diff", "--name-status", "-z", merge_base_sha, head_sha],
+                cwd=str(root), capture_output=True,
+            )
+            if p_diff.returncode != 0:
+                detail = p_diff.stderr.decode("utf-8", errors="replace").strip()
+                return {}, f"git diff failed for '{cleaned}': {detail}"
+        except OSError as exc:
+            return {}, f"git unavailable for --diff '{cleaned}': {exc}"
+        added, modified, deleted, renamed, all_changed = _parse_git_name_status_z(p_diff.stdout)
+        return {
+            "schema_version": 1,
+            "mode": "diff",
+            "base_ref": cleaned,
+            "base_sha": base_sha,
+            "merge_base_sha": merge_base_sha,
+            "head_sha": head_sha,
+            "added": added,
+            "modified": modified,
+            "deleted": deleted,
+            "renamed": renamed,
+            "all_changed": all_changed,
+        }, None
+
+    try:
+        p_head = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+            cwd=str(root), capture_output=True, text=True,
+        )
+    except OSError:
+        p_head = None
+    if p_head is None or p_head.returncode != 0:
+        return {
+            "schema_version": 1,
+            "mode": "full",
+            "base_ref": "",
+            "base_sha": "",
+            "merge_base_sha": "",
+            "head_sha": "",
+            "added": [],
+            "modified": [],
+            "deleted": [],
+            "renamed": [],
+            "all_changed": [],
+        }, None
+    head_sha = p_head.stdout.strip()
+    p_diff = subprocess.run(["git", "diff", "--name-status", "-z", "HEAD"], cwd=str(root), capture_output=True)
+    added, modified, deleted, renamed, all_changed = (
+        _parse_git_name_status_z(p_diff.stdout) if p_diff.returncode == 0 else ([], [], [], [], [])
     )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "invalid commit revision").strip()
-        return f"invalid --diff ref '{cleaned}': {detail}"
-    return None
+    p_untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        cwd=str(root), capture_output=True,
+    )
+    if p_untracked.returncode == 0:
+        untracked = [p.decode("utf-8", errors="surrogateescape") for p in p_untracked.stdout.split(b"\x00") if p]
+        added = sorted(set(added) | set(untracked))
+        all_changed = sorted(set(all_changed) | set(untracked))
+    return {
+        "schema_version": 1,
+        "mode": "working_tree" if all_changed else "full",
+        "base_ref": "HEAD",
+        "base_sha": head_sha,
+        "merge_base_sha": head_sha,
+        "head_sha": head_sha,
+        "added": added,
+        "modified": modified,
+        "deleted": deleted,
+        "renamed": renamed,
+        "all_changed": all_changed,
+    }, None
+
+
+def validate_diff_ref(root: Path, diff_ref: str) -> str | None:
+    """Verify that diff_ref resolves to a valid Git commit with a common merge base with HEAD."""
+    _, err = resolve_git_changeset(root, diff_ref)
+    return err
 
 
 def _git_changed_paths(root: Path, diff_ref: str | None) -> list[str]:
-    args = ["git", "diff", "--name-only", "-z", f"{diff_ref}...HEAD"] if diff_ref else ["git", "diff", "--name-only", "-z", "HEAD"]
-    proc = subprocess.run(args, cwd=str(root), capture_output=True)
-    if proc.returncode != 0:
+    changeset, err = resolve_git_changeset(root, diff_ref)
+    if err:
         return []
-    paths = [p.decode("utf-8", errors="surrogateescape") for p in proc.stdout.split(b"\x00") if p]
-    if not diff_ref:
-        st = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=str(root), capture_output=True)
-        if st.returncode == 0:
-            paths.extend([p.decode("utf-8", errors="surrogateescape") for p in st.stdout.split(b"\x00") if p])
-    return sorted(set(paths))
+    return list(changeset.get("all_changed", []))
 
 
 def _format_failure_excerpt(stdout: str, stderr: str, max_lines: int = 10, max_chars: int = 800) -> str:
@@ -551,9 +778,10 @@ def resolve_context_invariants(
     root: Path,
     paths: list[str] | None = None,
     diff_ref: str | None = None,
+    preloaded_invariants: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Return (resolved_paths, matching_active_invariants) for progressive-disclosure agent orientation."""
-    invariants, _ = load_invariants(root)
+    invariants = preloaded_invariants if preloaded_invariants is not None else load_invariants(root)[0]
     active = [inv for inv in invariants.values() if inv["status"] == "active"]
     root_resolved = root.resolve()
 
@@ -590,7 +818,7 @@ def resolve_context_invariants(
         candidate_path = root / clean_rel if clean_rel not in ("", ".") else root
         if clean_rel in ("", ".") or candidate_path.is_dir():
             if repo_files_cache is None:
-                repo_files_cache = _iter_repo_files(root)
+                repo_files_cache = _collect_working_tree_files(root)[0]
             if clean_rel in ("", "."):
                 expanded_files.extend(repo_files_cache)
             else:
@@ -672,85 +900,137 @@ def run_bound_invariant_verifiers_detailed(
     root: Path,
     paths: list[str] | None = None,
     diff_ref: str | None = None,
+    preloaded_invariants: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[str], int]:
-    """Execute bound verify: targets and return (errors, verifiers_run) with rich failure excerpts."""
-    _, matched = resolve_context_invariants(root, paths=paths, diff_ref=diff_ref)
+    """Execute bound verify: targets serially with BATTEN_CHANGESET_FILE and normalized timeout/spawn errors."""
+    changeset, cs_err = resolve_git_changeset(root, diff_ref)
+    if cs_err:
+        return [cs_err], 0
+    _, matched = resolve_context_invariants(
+        root, paths=paths, diff_ref=diff_ref, preloaded_invariants=preloaded_invariants
+    )
     errors: list[str] = []
     seen_targets: set[tuple[str, str]] = set()
     verifiers_run = 0
+    changeset_file: Path | None = None
+    run_env = dict(os.environ)
 
-    for inv in matched:
-        run_cwd, cwd_err = _validate_verify_cwd(root, inv["file"], inv.get("verify_cwd", ""))
-        if cwd_err or run_cwd is None:
-            errors.append(cwd_err or f"{inv['file']}: invalid verify_cwd")
-            continue
-        for target in inv["verify"]:
-            dedup_key = (str(run_cwd), target)
-            if dedup_key in seen_targets:
+    if matched:
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", prefix="batten-changeset-", suffix=".json", delete=False
+            ) as tf:
+                json.dump(changeset, tf, indent=2)
+                tf.write("\n")
+                changeset_file = Path(tf.name)
+            run_env["BATTEN_CHANGESET_FILE"] = str(changeset_file)
+            if changeset.get("base_sha"):
+                run_env["BATTEN_BASE_REF"] = str(changeset["base_sha"])
+        except OSError as exc:
+            return [f"failed to write BATTEN_CHANGESET_FILE: {exc}"], 0
+
+    try:
+        for inv in matched:
+            run_cwd, cwd_err = _validate_verify_cwd(root, inv["file"], inv.get("verify_cwd", ""))
+            if cwd_err or run_cwd is None:
+                errors.append(cwd_err or f"{inv['file']}: invalid verify_cwd")
                 continue
-            seen_targets.add(dedup_key)
-            if target.startswith("cmd:"):
-                cmd_str = target[4:].strip()
-                verifiers_run += 1
-                proc = subprocess.run(cmd_str, cwd=str(run_cwd), shell=True, capture_output=True, text=True, timeout=180)
-                if proc.returncode != 0:
-                    excerpt = _format_failure_excerpt(proc.stdout or "", proc.stderr or "")
-                    cwd_note = f" in {inv['verify_cwd']}" if inv.get("verify_cwd") else ""
-                    msg = f"invariant {inv['id']}: verify command failed (exit {proc.returncode}) [{cmd_str}{cwd_note}]"
-                    if excerpt:
-                        msg += f"\n{excerpt}"
-                    errors.append(msg)
-            elif "::" in target and target.split("::", 1)[0].endswith(".py"):
-                file_part, test_name = target.split("::", 1)
-                fp = root / file_part
-                if not fp.is_file():
-                    errors.append(f"invariant {inv['id']}: bound test file not found '{file_part}'")
+            for target in inv["verify"]:
+                dedup_key = (str(run_cwd), target)
+                if dedup_key in seen_targets:
                     continue
-                matches, parse_err = _resolve_python_unittest_targets(fp, test_name)
-                if parse_err:
-                    errors.append(f"invariant {inv['id']}: {parse_err}")
-                    continue
-                if not matches:
-                    errors.append(f"invariant {inv['id']}: bound test symbol '{test_name}' not found in '{file_part}'")
-                    continue
-                if len(matches) > 1:
+                seen_targets.add(dedup_key)
+                if target.startswith("cmd:"):
+                    cmd_str = target[4:].strip()
+                    verifiers_run += 1
+                    try:
+                        proc = subprocess.run(
+                            cmd_str,
+                            cwd=str(run_cwd),
+                            env=run_env,
+                            shell=True,
+                            capture_output=True,
+                            text=True,
+                            timeout=180,
+                        )
+                    except subprocess.TimeoutExpired:
+                        errors.append(f"invariant {inv['id']}: verify command timed out after 180s [{cmd_str}]")
+                        continue
+                    except OSError as exc:
+                        errors.append(f"invariant {inv['id']}: failed to launch verify command ({exc}) [{cmd_str}]")
+                        continue
+                    if proc.returncode != 0:
+                        excerpt = _format_failure_excerpt(proc.stdout or "", proc.stderr or "")
+                        cwd_note = f" in {inv['verify_cwd']}" if inv.get("verify_cwd") else ""
+                        msg = f"invariant {inv['id']}: verify command failed (exit {proc.returncode}) [{cmd_str}{cwd_note}]"
+                        if excerpt:
+                            msg += f"\n{excerpt}"
+                        errors.append(msg)
+                elif "::" in target and target.split("::", 1)[0].endswith(".py"):
+                    file_part, test_name = target.split("::", 1)
+                    fp = root / file_part
+                    if not fp.is_file():
+                        errors.append(f"invariant {inv['id']}: bound test file not found '{file_part}'")
+                        continue
+                    matches, parse_err = _resolve_python_unittest_targets(fp, test_name)
+                    if parse_err:
+                        errors.append(f"invariant {inv['id']}: {parse_err}")
+                        continue
+                    if not matches:
+                        errors.append(f"invariant {inv['id']}: bound test symbol '{test_name}' not found in '{file_part}'")
+                        continue
+                    if len(matches) > 1:
+                        errors.append(
+                            f"invariant {inv['id']}: ambiguous bound test symbol '{test_name}' in '{file_part}' "
+                            f"(matches {matches}; qualify as ClassName.method)"
+                        )
+                        continue
+                    exact_id = matches[0]
+                    cmd_list = [sys.executable, "-c", _EXACT_UNITTEST_RUNNER, str(fp), exact_id, str(root)]
+                    cmd_display = f"{sys.executable} -m unittest {exact_id} ({file_part})"
+                    verifiers_run += 1
+                    try:
+                        proc = subprocess.run(
+                            cmd_list,
+                            cwd=str(run_cwd),
+                            env=run_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=180,
+                        )
+                    except subprocess.TimeoutExpired:
+                        errors.append(f"invariant {inv['id']}: bound test '{target}' timed out after 180s [{cmd_display}]")
+                        continue
+                    except OSError as exc:
+                        errors.append(f"invariant {inv['id']}: failed to launch bound test '{target}' ({exc})")
+                        continue
+                    stderr = proc.stderr or ""
+                    stdout = proc.stdout or ""
+                    if re.search(r"\b(skipped|expected failures|unexpected successes)=", stderr):
+                        excerpt = _format_failure_excerpt(stdout, stderr)
+                        msg = (
+                            f"invariant {inv['id']}: bound test '{target}' did not produce a clean passing outcome "
+                            f"(skipped/expectedFailure cannot clear verification) [{cmd_display}]"
+                        )
+                        if excerpt:
+                            msg += f"\n{excerpt}"
+                        errors.append(msg)
+                    elif proc.returncode != 0 or "Ran 0 tests" in stderr:
+                        excerpt = _format_failure_excerpt(stdout, stderr)
+                        msg = f"invariant {inv['id']}: bound test '{target}' failed or ran 0 tests [{cmd_display}]"
+                        if excerpt:
+                            msg += f"\n{excerpt}"
+                        errors.append(msg)
+                else:
                     errors.append(
-                        f"invariant {inv['id']}: ambiguous bound test symbol '{test_name}' in '{file_part}' "
-                        f"(matches {matches}; qualify as ClassName.method)"
+                        f"invariant {inv['id']}: bound verify target '{target}' is not executable (use 'tests/file.py::test_name' or 'cmd: <command>')"
                     )
-                    continue
-                exact_id = matches[0]
-                cmd_list = [sys.executable, "-c", _EXACT_UNITTEST_RUNNER, str(fp), exact_id, str(root)]
-                cmd_display = f"{sys.executable} -m unittest {exact_id} ({file_part})"
-                verifiers_run += 1
-                proc = subprocess.run(
-                    cmd_list,
-                    cwd=str(run_cwd),
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
-                )
-                stderr = proc.stderr or ""
-                stdout = proc.stdout or ""
-                if re.search(r"\b(skipped|expected failures|unexpected successes)=", stderr):
-                    excerpt = _format_failure_excerpt(stdout, stderr)
-                    msg = (
-                        f"invariant {inv['id']}: bound test '{target}' did not produce a clean passing outcome "
-                        f"(skipped/expectedFailure cannot clear verification) [{cmd_display}]"
-                    )
-                    if excerpt:
-                        msg += f"\n{excerpt}"
-                    errors.append(msg)
-                elif proc.returncode != 0 or "Ran 0 tests" in stderr:
-                    excerpt = _format_failure_excerpt(stdout, stderr)
-                    msg = f"invariant {inv['id']}: bound test '{target}' failed or ran 0 tests [{cmd_display}]"
-                    if excerpt:
-                        msg += f"\n{excerpt}"
-                    errors.append(msg)
-            else:
-                errors.append(
-                    f"invariant {inv['id']}: bound verify target '{target}' is not executable (use 'tests/file.py::test_name' or 'cmd: <command>')"
-                )
+    finally:
+        if changeset_file is not None:
+            try:
+                changeset_file.unlink(missing_ok=True)
+            except OSError:
+                pass
     return errors, verifiers_run
 
 

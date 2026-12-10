@@ -14,6 +14,7 @@ from .intent import (
     check_invariants,
     load_invariants,
     normalize_diff_ref,
+    resolve_git_changeset,
     run_bound_invariant_verifiers_detailed,
     validate_diff_ref,
 )
@@ -43,7 +44,9 @@ def run_check_suite(
     notes.extend(skill_notes)
 
     errors.extend(check_skills_lock(root))
-    errors.extend(check_invariants(root))
+
+    invariants, inv_load_errs = load_invariants(root)
+    errors.extend(check_invariants(root, preloaded=(invariants, inv_load_errs)))
     errors.extend(check_llp_v2(root))
     errors.extend(check_design_md(root))
 
@@ -51,16 +54,17 @@ def run_check_suite(
     if norm_err:
         errors.append(norm_err)
     elif norm_diff is not None:
-        diff_err = validate_diff_ref(root, norm_diff)
+        changeset, diff_err = resolve_git_changeset(root, norm_diff)
         if diff_err:
             errors.append(diff_err)
         else:
-            errors.extend(check_tests_not_weakened(root, norm_diff))
+            errors.extend(check_tests_not_weakened(root, changeset["merge_base_sha"], changeset["head_sha"]))
 
-    invariants, _ = load_invariants(root)
     verifiers_run = 0
     if verify_invariants and not errors:
-        v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(root, diff_ref=norm_diff)
+        v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
+            root, diff_ref=norm_diff, preloaded_invariants=invariants
+        )
         errors.extend(v_errs)
 
     return {
@@ -72,10 +76,11 @@ def run_check_suite(
     }
 
 
-def check_tests_not_weakened(root: Path, base_ref: str) -> list[str]:
-    """Scan git diff against base_ref for test-weakening anti-patterns (JS/TS/Python)."""
+def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = None) -> list[str]:
+    """Scan git diff against base_ref (or base_ref..head_ref) for test-weakening anti-patterns (JS/TS/Python)."""
+    diff_cmd = ["git", "diff", "--unified=0", base_ref, head_ref] if head_ref else ["git", "diff", "--unified=0", base_ref]
     proc = subprocess.run(
-        ["git", "diff", "--unified=0", base_ref],
+        diff_cmd,
         cwd=root,
         capture_output=True,
         text=True,
