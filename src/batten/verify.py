@@ -9,9 +9,63 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .context import check_context
+from .intent import (
+    check_invariants,
+    load_invariants,
+    run_bound_invariant_verifiers_detailed,
+    validate_diff_ref,
+)
+from .llp_design import check_design_md, check_llp_v2
+from .skills import check_skills, check_skills_lock
+
 MAX_SILENT_TAIL_CHARS = 4_000
 VALID_VERDICTS = {"PASS", "FAIL_FIXABLE", "FAIL_TEST_TAMPERING", "ESCALATE_IMPOSSIBLE_SPEC"}
 VALID_NEXT_ACTIONS = {"MERGE_READY", "RETURN_TO_GENERATOR", "HALT_FOR_HUMAN"}
+
+
+def run_check_suite(
+    root: Path,
+    diff_ref: str | None = None,
+    verify_invariants: bool = False,
+) -> dict[str, Any]:
+    """Unified deterministic check suite shared by CLI (`batten check`) and MCP (`batten_check`)."""
+    errors: list[str] = []
+    notes: list[str] = []
+
+    ctx_errs, ctx_notes = check_context(root)
+    errors.extend(ctx_errs)
+    notes.extend(ctx_notes)
+
+    skill_errs, skill_notes = check_skills(root)
+    errors.extend(skill_errs)
+    notes.extend(skill_notes)
+
+    errors.extend(check_skills_lock(root))
+    errors.extend(check_invariants(root))
+    errors.extend(check_llp_v2(root))
+    errors.extend(check_design_md(root))
+
+    if diff_ref:
+        diff_err = validate_diff_ref(root, diff_ref)
+        if diff_err:
+            errors.append(diff_err)
+        else:
+            errors.extend(check_tests_not_weakened(root, diff_ref))
+
+    invariants, _ = load_invariants(root)
+    verifiers_run = 0
+    if verify_invariants and not errors:
+        v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(root, diff_ref=diff_ref)
+        errors.extend(v_errs)
+
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "notes": notes,
+        "invariants_checked": len(invariants),
+        "verifiers_run": verifiers_run,
+    }
 
 
 def check_tests_not_weakened(root: Path, base_ref: str) -> list[str]:

@@ -49,14 +49,15 @@ batten audit
 
 ### Stage 1: Advisory mode (first 3–5 PRs)
 
-Run Batten in CI with `continue-on-error: true` (or locally) while you add your initial invariants and lock existing skills:
+Run Batten in CI with `continue-on-error: true` while you add your initial invariants and lock existing skills:
 
 ```yaml
 - name: Batten checks (advisory)
+  uses: anujsharma2610/batten@v1
   continue-on-error: true
-  run: |
-    batten check --verify-invariants --diff origin/main --output-format github
-    batten audit --output-format github
+  with:
+    diff_base: origin/main
+    verify_invariants: "true"
 ```
 
 ### Stage 2: Enforcing mode

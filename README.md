@@ -1,16 +1,31 @@
 # Batten
 
-> **ESLint and `package-lock.json` keep human code and dependencies honest. Batten does the same thing for AI coding agents.**
+> **Write a repository rule once, inject it only for matching files, and prove its bound test ran in CI — across every coding agent.**
 
-Batten is a zero-dependency Python 3 CLI that gives any repository one offline governance and verification layer across **Claude Code**, **GitHub Copilot**, **OpenAI Codex**, **Gemini CLI**, **Cursor**, **Windsurf**, **AWS Kiro**, **JetBrains Junie**, **Cline/OpenCode**, and **T3 Code**.
+Batten is a zero-dependency Python 3 CLI that turns fragile `AGENTS.md` prose into **executable invariants** and gives any repository one offline governance and verification layer across **Claude Code**, **GitHub Copilot**, **OpenAI Codex**, **Gemini CLI**, **Cursor**, **Windsurf**, **AWS Kiro**, **JetBrains Junie**, **Cline/OpenCode**, and **T3 Code**.
 
-## Highlights
+## The Core Loop: Executable Invariants
 
-- **Zero runtime dependencies:** Runs on Python 3.10+ standard library alone—or as a single standalone executable (`dist/batten`). No server, no database, no API keys.
-- **Executable repo invariants (`batten/invariants/`):** Replace 500-line `AGENTS.md` manuals with short Markdown contracts scoped by file globs and bound to real tests. Agents load *only* the rules for the files they are about to edit (`batten context` or `batten mcp`).
-- **Write-once safety hooks (`hooks.yaml`):** Define `pre_shell`, `pre_write`, `post_edit`, and `pre_stop` guardrails once (including built-in `shell-guard`, `secret-guard`, `frozen-files`, and `context-inject`) and compile into `.claude/settings.json`, `.gemini/settings.json`, `.codex/hooks.json`, `.cursor/hooks.json`, `.github/hooks/batten.json`, `.windsurf/hooks.json`, `.kiro/hooks/batten.json`, and `lefthook.yml` (with PowerShell keys for Windows).
+1. **Write the rule once** under `batten/invariants/<domain>/<slug>.md` with `applies_to:` file globs and `verify:` test targets.
+2. **Orient agents on demand:** Before editing, any agent runs `batten context <path>` (or calls `batten mcp`) and loads *only* the invariants governing those files — no 500-line root `AGENTS.md` bloat.
+3. **Prove it in CI:** `batten check --verify-invariants` validates that globs haven't rotted, `@batten` anchors resolve, and every bound test actually executed and passed (skipped tests fail closed).
+
+```bash
+$ batten context src/batten/evidence.py
+# Batten Context (src/batten/evidence.py)
+
+## `evidence.fail-closed` (`batten/invariants/evidence/fail-closed.md`)
+`batten evidence verify` must recompute live `commit_sha`, `diff_sha256`, and `risk_tier`...
+- **Applies to:** `src/batten/evidence.py`
+- **Verify:** `tests/test_batten.py::test_evidence_fail_closed_provenance_checks`
+```
+
+## Supporting Governance Layers
+
+- **Write-once safety hooks (`hooks.yaml`):** Define `pre_shell`, `pre_write`, `post_edit`, and `pre_stop` guardrails once (including built-in `shell-guard`, `secret-guard`, `frozen-files`, and `context-inject`) and compile into `.claude/settings.json`, `.gemini/settings.json`, `.codex/hooks.json`, `.cursor/hooks.json`, `.github/hooks/batten.json`, `.windsurf/hooks.json`, `.kiro/hooks/batten.json`, and `lefthook.yml`.
 - **Closed skill lockfile & security audit:** Pin every installed skill by SHA-256 tree hash (`.batten/skill-policy.json`) and scan skills, native hook configs, and docs for prompt injection, hidden Unicode, and unsafe shell commands (SARIF 2.1.0 & GitHub PR annotations).
 - **Tamper-evident PR evidence & worktree leases:** Verify live Git diffs, risk tiers, and HMAC-SHA256 signed CI check results (`batten evidence collect|sign|verify`), and coordinate shared local resources across parallel Git worktrees (`batten lease`).
+- **Zero runtime dependencies:** Runs on Python 3.10+ standard library alone — or as a single standalone executable (`dist/batten`). No server, no database, no API keys.
 
 ## Requirements
 
@@ -34,8 +49,8 @@ python3 dist/batten --help
 ## 2-Minute Quickstart
 
 ```bash
-# 1. Initialize AGENTS.src.md, AGENTS.md, CLAUDE.md, and .gemini/settings.json
-batten init
+# 1. Initialize AGENTS.src.md, harness pointers, and optional stack preset
+batten init --preset auto
 
 # 2. Add your first executable invariant
 batten intent new auth.rotate-token \
@@ -51,16 +66,13 @@ batten lock && batten compile
 batten check --verify-invariants && batten audit
 ```
 
-What an agent runs before touching a file:
+### Add to GitHub Actions
 
-```bash
-$ batten context src/batten/evidence.py
-# Batten Context (src/batten/evidence.py)
-
-## `evidence.fail-closed` (`batten/invariants/evidence/fail-closed.md`)
-`batten evidence verify` must recompute live `commit_sha`, `diff_sha256`, and `risk_tier`...
-- **Applies to:** `src/batten/evidence.py`
-- **Verify:** `tests/test_batten.py::test_evidence_fail_closed_provenance_checks`
+```yaml
+- uses: anujsharma2610/batten@v1
+  with:
+    diff_base: origin/main
+    verify_invariants: "true"
 ```
 
 ## Documentation

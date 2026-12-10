@@ -1,5 +1,9 @@
 # Part 7: Blueprints, Agent Readiness Scoring, and Proof-Carrying PRs
 
+> **Status: Historical / Proposed (Partial)**
+> - **Shipped:** Section 3 — Proof-Carrying PRs (`batten evidence collect|sign|verify|render`) and descriptive repository governance inventory (`batten status`, with `batten score` as an alias).
+> - **Proposed / Not Implemented:** Section 1 (`batten blueprint validate`) and Section 2 (9-pillar L1–L5 gated readiness scoring). These remain design notes and are not active CLI commands.
+
 ## 1. Blueprints (Deterministic + Bounded Agentic State Machines)
 Inspired by Stripe Minions' Blueprints pattern, production coding-agent workflows MUST interleave **deterministic code nodes** (git hydration, fast local lint, typecheck, unit tests, security audit) with **bounded agentic nodes** rather than relying on open-ended autonomous loops.
 

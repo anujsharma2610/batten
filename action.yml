@@ -1,14 +1,25 @@
 name: Batten Check
-description: Run deterministic Batten checks (closed skill inventory, strict 6-key SKILL.md, AGENTS.md budget, security audit, and tests-not-weakened).
+description: Run deterministic Batten checks (executable invariants, closed skill inventory, strict 6-key SKILL.md, AGENTS.md budget, security audit, and tests-not-weakened).
+branding:
+  icon: shield
+  color: blue
 inputs:
   diff_base:
-    description: Git base ref for tests-not-weakened diff check (e.g. origin/main)
+    description: Git base ref for tests-not-weakened and diff-scoped checks (e.g. origin/main)
     required: false
     default: ""
+  verify_invariants:
+    description: Execute bound verify targets for matching active invariants
+    required: false
+    default: "true"
   run_audit:
     description: Run static security and capability audit on skills and hooks
     required: false
     default: "true"
+  output_format:
+    description: Output format for check and audit (github or text)
+    required: false
+    default: "github"
 
 runs:
   using: composite
@@ -17,13 +28,24 @@ runs:
       shell: bash
       env:
         BATTEN_DIFF_BASE: ${{ inputs.diff_base }}
+        BATTEN_VERIFY_INVARIANTS: ${{ inputs.verify_invariants }}
         BATTEN_RUN_AUDIT: ${{ inputs.run_audit }}
+        BATTEN_OUTPUT_FORMAT: ${{ inputs.output_format }}
+        PYTHONUTF8: "1"
       run: |
-        if [ -n "$BATTEN_DIFF_BASE" ]; then
-          python3 "${{ github.action_path }}/bin/batten" check --diff "$BATTEN_DIFF_BASE"
-        else
-          python3 "${{ github.action_path }}/bin/batten" check
+        PYTHON_BIN="$(command -v python3 || command -v python)"
+        if [ -z "$PYTHON_BIN" ]; then
+          echo "::error::Python 3.10+ is required to run Batten."
+          exit 1
         fi
+        CHECK_ARGS=(check --output-format "$BATTEN_OUTPUT_FORMAT")
+        if [ -n "$BATTEN_DIFF_BASE" ]; then
+          CHECK_ARGS+=(--diff "$BATTEN_DIFF_BASE")
+        fi
+        if [ "$BATTEN_VERIFY_INVARIANTS" = "true" ]; then
+          CHECK_ARGS+=(--verify-invariants)
+        fi
+        "$PYTHON_BIN" "${{ github.action_path }}/bin/batten" "${CHECK_ARGS[@]}"
         if [ "$BATTEN_RUN_AUDIT" = "true" ]; then
-          python3 "${{ github.action_path }}/bin/batten" audit
+          "$PYTHON_BIN" "${{ github.action_path }}/bin/batten" audit --output-format "$BATTEN_OUTPUT_FORMAT"
         fi

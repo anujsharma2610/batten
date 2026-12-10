@@ -10,27 +10,24 @@ from pathlib import Path
 from . import __version__
 from .audit import audit_repo_detailed, format_audit_sarif
 from .bundle import build_single_file_bundle
-from .context import check_context, compile_agents_md
+from .context import compile_agents_md
 from .doctor import format_doctor_terminal, run_doctor
 from .evidence import collect_evidence, render_evidence_markdown, sign_evidence, verify_evidence
 from .hooks import compile_hooks, dispatch_hook
 from .intent import (
-    check_invariants,
     create_invariant,
     format_context_markdown,
     load_invariants,
     resolve_context_invariants,
-    run_bound_invariant_verifiers,
     supersede_invariant,
     validate_diff_ref,
 )
-from .llp_design import check_design_md, check_llp_v2
 from .mcp_server import serve_mcp_stdio
 from .pack import compile_skill_pack
 from .readiness import format_status_terminal, inspect_repo_status
 from .shed import analyze_shedding
-from .skills import check_skills, check_skills_lock, generate_skills_lock
-from .verify import check_tests_not_weakened, evaluate_verdict_gate, init_handoff, run_silent, validate_handoff
+from .skills import generate_skills_lock
+from .verify import evaluate_verdict_gate, init_handoff, run_check_suite, run_silent, validate_handoff
 from .worktree import acquire_lease, list_leases, release_lease
 
 
@@ -50,7 +47,18 @@ def _detect_preset(root: Path) -> str:
     return "generic"
 
 
-def _apply_init_preset(root: Path, preset: str, created: list[str]) -> None:
+def _normalize_scope(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = Path(raw.strip()).as_posix().strip("/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned or cleaned == ".":
+        return None
+    return cleaned
+
+
+def _apply_init_preset(root: Path, preset: str, created: list[str], scope: str | None = None) -> None:
     hooks_file = root / "hooks.yaml"
     if not hooks_file.exists():
         hooks_file.write_text(
@@ -96,8 +104,13 @@ def _apply_init_preset(root: Path, preset: str, created: list[str]) -> None:
         ],
     }
     for inv_id, applies, verify, summary in preset_invariants.get(preset, []):
+        scoped_applies = [f"{scope}/{g}" for g in applies] if scope else applies
+        scoped_verify = [
+            f"cmd: cd {scope} && {v[4:].strip()}" if (scope and v.startswith("cmd:")) else v
+            for v in verify
+        ]
         try:
-            p = create_invariant(root, inv_id=inv_id, applies_to=applies, verify=verify, summary=summary, status="draft")
+            p = create_invariant(root, inv_id=inv_id, applies_to=scoped_applies, verify=scoped_verify, summary=summary, status="draft")
             created.append(p.relative_to(root).as_posix())
         except FileExistsError:
             pass
@@ -153,9 +166,11 @@ def cmd_init(args: argparse.Namespace) -> int:
             created.append(".junie/guidelines.md")
 
     preset = getattr(args, "preset", None)
+    scope = _normalize_scope(getattr(args, "scope", None))
     if preset:
-        resolved_preset = _detect_preset(root) if preset == "auto" else preset
-        _apply_init_preset(root, resolved_preset, created)
+        detect_dir = (root / scope) if (scope and (root / scope).is_dir()) else root
+        resolved_preset = _detect_preset(detect_dir) if preset == "auto" else preset
+        _apply_init_preset(root, resolved_preset, created, scope=scope)
 
     receipt_path = root / ".batten" / "receipt.json"
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -202,6 +217,11 @@ def cmd_hook(args: argparse.Namespace) -> int:
 
 def cmd_context(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
+    if args.diff is not None and args.diff.strip():
+        diff_err = validate_diff_ref(root, args.diff)
+        if diff_err:
+            print(f"✗ {diff_err}", file=sys.stderr)
+            return 1
     paths, matched = resolve_context_invariants(root, paths=args.paths or None, diff_ref=args.diff)
     if args.prime:
         status = inspect_repo_status(root)
@@ -280,36 +300,14 @@ def cmd_intent(args: argparse.Namespace) -> int:
 
 def cmd_check(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    errors: list[str] = []
-    notes: list[str] = []
-
-    ctx_errs, ctx_notes = check_context(root)
-    errors.extend(ctx_errs)
-    notes.extend(ctx_notes)
-
-    skill_errs, skill_notes = check_skills(root)
-    errors.extend(skill_errs)
-    notes.extend(skill_notes)
-
-    errors.extend(check_skills_lock(root))
-    errors.extend(check_invariants(root))
-    errors.extend(check_llp_v2(root))
-    errors.extend(check_design_md(root))
-
-    if args.diff:
-        diff_err = validate_diff_ref(root, args.diff)
-        if diff_err:
-            errors.append(diff_err)
-        else:
-            errors.extend(check_tests_not_weakened(root, args.diff))
-
-    if args.verify_invariants and not errors:
-        errors.extend(run_bound_invariant_verifiers(root, diff_ref=args.diff))
+    result = run_check_suite(root, diff_ref=args.diff, verify_invariants=args.verify_invariants)
+    errors: list[str] = result["errors"]
+    notes: list[str] = result["notes"]
 
     out_fmt = getattr(args, "output_format", "text")
     if out_fmt == "github":
         for e in errors:
-            print(f"::error::{e}")
+            print(f"::error::{e.replace(chr(10), '%0A')}")
         return 1 if errors else 0
 
     for n in notes:
@@ -576,6 +574,7 @@ def main() -> int:
 
     p_init = sub.add_parser("init", help="Initialize AGENTS.src.md, harness pointers, and optional stack presets")
     p_init.add_argument("--preset", choices=["auto", "python", "node-ts", "nestjs-prisma", "expo-rn", "go", "rust"], default=None, help="Scaffold starter hooks.yaml and stack-tailored invariants")
+    p_init.add_argument("--scope", "--package", dest="scope", default=None, help="Subpackage directory for monorepo preset detection and scoped globs (e.g., apps/mobile)")
     p_init.add_argument("--with-copilot", action="store_true", help="Also create .github/copilot-instructions.md pointer")
     p_init.add_argument("--with-junie", action="store_true", help="Also create .junie/guidelines.md pointer")
     p_init.add_argument("--all-harnesses", action="store_true", help="Scaffold pointers for Claude, Gemini, GitHub Copilot, and JetBrains Junie")

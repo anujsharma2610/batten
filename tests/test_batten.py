@@ -1420,6 +1420,101 @@ class TestBattenV6(unittest.TestCase):
         )
         self.assertTrue(bad_diff["result"]["isError"])
 
+    def test_v12_core_improvements(self) -> None:
+        from batten import intent, mcp_server
+
+        # 1. Directory-scoped batten context returns governing invariants
+        paths, matched = intent.resolve_context_invariants(REPO_ROOT, paths=["src/batten/"])
+        self.assertEqual(paths, ["src/batten/"])
+        matched_ids = {m["id"] for m in matched}
+        self.assertIn("evidence.fail-closed", matched_ids)
+        self.assertIn("runtime.stdlib-only", matched_ids)
+
+        # 2. CLI batten context --diff rejects invalid refs (parity with MCP)
+        proc_bad = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "bin" / "batten"), "context", "--diff", "no-such-git-ref-xyz"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(proc_bad.returncode, 1)
+        self.assertIn("invalid --diff ref", proc_bad.stderr)
+
+        # 3. Shared run_check_suite parity between verify.run_check_suite and MCP batten_check
+        suite = verify.run_check_suite(REPO_ROOT, verify_invariants=False)
+        self.assertTrue(suite["ok"])
+        self.assertGreaterEqual(suite["invariants_checked"], 6)
+        self.assertEqual(suite["verifiers_run"], 0)
+        mcp_resp = mcp_server.handle_mcp_request(
+            REPO_ROOT,
+            {"jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": {"name": "batten_check", "arguments": {}}},
+        )
+        self.assertFalse(mcp_resp["result"]["isError"])
+        mcp_payload = json.loads(mcp_resp["result"]["content"][0]["text"])
+        self.assertEqual(mcp_payload["ok"], suite["ok"])
+        self.assertEqual(mcp_payload["invariants_checked"], suite["invariants_checked"])
+
+        # 4. Rich failure excerpt from failing bound verifier + action.yml defaults
+        action_text = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("verify_invariants:", action_text)
+        self.assertIn("output_format:", action_text)
+        self.assertIn("branding:", action_text)
+
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "src").mkdir()
+            (r / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            intent.create_invariant(
+                r,
+                inv_id="demo.failing-cmd",
+                applies_to=["src/**/*.py"],
+                verify=[f"cmd: {sys.executable} -c \"import sys; sys.stderr.write('BOOM_DETAIL_LINE\\n'); sys.exit(2)\""],
+                summary="Must fail with excerpt.",
+                status="active",
+            )
+            errs, count = intent.run_bound_invariant_verifiers_detailed(r)
+            self.assertEqual(count, 1)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("demo.failing-cmd", errs[0])
+            self.assertIn("BOOM_DETAIL_LINE", errs[0])
+
+        # 5. batten lock enforces MAX_ACTIVE_SKILLS budget consistently with batten check
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            for i in range(skills.MAX_ACTIVE_SKILLS + 1):
+                sdir = r / "skills" / f"skill-{i:02d}"
+                sdir.mkdir(parents=True)
+                (sdir / "SKILL.md").write_text(
+                    f"---\nname: skill-{i:02d}\ndescription: Test skill {i}\n---\nBody\n",
+                    encoding="utf-8",
+                )
+            lock_path, _, lock_errs = skills.generate_skills_lock(r)
+            self.assertTrue(any("exceeds hard budget" in e for e in lock_errs))
+            self.assertFalse(lock_path.exists())
+
+        # 6. batten init --preset auto --scope <pkg> detects subpackage stack & scopes globs
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "package.json").write_text('{"name": "monorepo-root"}\n', encoding="utf-8")
+            mobile = r / "apps" / "mobile"
+            mobile.mkdir(parents=True)
+            (mobile / "package.json").write_text('{"name": "mobile"}\n', encoding="utf-8")
+            (mobile / "app.json").write_text('{"expo": {"name": "mobile"}}\n', encoding="utf-8")
+            proc_init = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "bin" / "batten"), "--root", str(r), "init", "--preset", "auto", "--scope", "apps/mobile"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(proc_init.returncode, 0, proc_init.stderr)
+            inv_file = r / "batten" / "invariants" / "ui" / "typecheck.md"
+            self.assertTrue(inv_file.exists())
+            inv_text = inv_file.read_text(encoding="utf-8")
+            self.assertIn("apps/mobile/app/**/*.tsx", inv_text)
+            self.assertIn("cmd: cd apps/mobile && npx tsc --noEmit", inv_text)
+
 
 if __name__ == "__main__":
     unittest.main()

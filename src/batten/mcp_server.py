@@ -8,20 +8,15 @@ from typing import Any, TextIO
 
 from . import __version__
 from .audit import audit_repo_detailed
-from .context import check_context
 from .doctor import run_doctor
 from .intent import (
-    check_invariants,
     format_context_markdown,
     load_invariants,
     resolve_context_invariants,
-    run_bound_invariant_verifiers,
     validate_diff_ref,
 )
-from .llp_design import check_design_md, check_llp_v2
 from .readiness import inspect_repo_status
-from .skills import check_skills, check_skills_lock
-from .verify import check_tests_not_weakened
+from .verify import run_check_suite
 from .worktree import acquire_lease, list_leases, release_lease
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -121,25 +116,15 @@ def _call_mcp_tool(root: Path, name: str, arguments: dict[str, Any]) -> tuple[st
         return json.dumps({"invariants": list(invariants.values()), "errors": errs}, indent=2), bool(errs)
 
     if name == "batten_check":
-        errors: list[str] = []
-        ctx_errs, _ = check_context(root)
-        errors.extend(ctx_errs)
-        skill_errs, _ = check_skills(root)
-        errors.extend(skill_errs)
-        errors.extend(check_skills_lock(root))
-        errors.extend(check_invariants(root))
-        errors.extend(check_llp_v2(root))
-        errors.extend(check_design_md(root))
         diff_ref = arguments.get("diff")
-        if diff_ref:
-            diff_err = validate_diff_ref(root, str(diff_ref))
-            if diff_err:
-                errors.append(diff_err)
-            else:
-                errors.extend(check_tests_not_weakened(root, str(diff_ref)))
-        if arguments.get("verify_invariants") and not errors:
-            errors.extend(run_bound_invariant_verifiers(root, diff_ref=str(diff_ref) if diff_ref else None))
-        return json.dumps({"ok": not errors, "errors": errors}, indent=2), bool(errors)
+        if diff_ref is not None and not isinstance(diff_ref, str):
+            return "Invalid 'diff': expected string.", True
+        result = run_check_suite(
+            root,
+            diff_ref=diff_ref if (isinstance(diff_ref, str) and diff_ref.strip()) else None,
+            verify_invariants=bool(arguments.get("verify_invariants")),
+        )
+        return json.dumps(result, indent=2), not result["ok"]
 
     if name == "batten_audit":
         detailed = audit_repo_detailed(root)
