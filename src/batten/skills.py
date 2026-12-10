@@ -398,6 +398,9 @@ def check_skills_lock(root: Path) -> list[str]:
 def generate_skills_lock(root: Path, source_label: str = "local", out_path: Path | None = None) -> tuple[Path, int, list[str]]:
     """Generate/update closed-inventory skill policy for all discovered skills in root."""
     lock_path = out_path or (root / ".batten" / "skill-policy.json")
+    _, _, _, existing_policy_errs = load_skill_policy(root)
+    if existing_policy_errs:
+        return lock_path, 0, existing_policy_errs
     validation_errs, _ = check_skills(root)
     if validation_errs:
         return lock_path, 0, validation_errs

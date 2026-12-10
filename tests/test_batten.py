@@ -1741,16 +1741,33 @@ class TestBattenV6(unittest.TestCase):
             self.assertEqual(sarif_1["runs"][0]["tool"]["driver"]["rules"][0]["defaultConfiguration"]["level"], "error")
             self.assertEqual(sarif_2["runs"][0]["tool"]["driver"]["rules"][0]["defaultConfiguration"]["level"], "error")
 
-        # 7. Malformed & invalid-UTF-8 lockfiles and SKILL.md must NEVER crash check/doctor/audit/lock
+        # 7. Malformed & invalid-UTF-8 lockfiles and SKILL.md must NEVER crash check/doctor/audit/lock and MUST block
         for bad_bytes in (b"[]", b'{"version":1,"skills":[]}', b'{"version":1,"skills":{"demo":"bad"}}', b"\x80"):
             with tempfile.TemporaryDirectory() as td:
                 r = Path(td)
+                sdir = r / "skills" / "demo"
+                sdir.mkdir(parents=True)
+                (sdir / "SKILL.md").write_text("---\nname: demo\ndescription: Demo\n---\nBody\n", encoding="utf-8")
                 (r / "skills-lock.json").write_bytes(bad_bytes)
                 self.assertTrue(len(skills.check_skills_lock(r)) >= 1, bad_bytes)
+                _, _, l_errs = skills.generate_skills_lock(r)
+                self.assertTrue(len(l_errs) >= 1, bad_bytes)
+                self.assertFalse((r / ".batten" / "skill-policy.json").exists())
                 doc = doctor.run_doctor(r)
                 self.assertFalse(doc["ok"], bad_bytes)
                 aud_errs = audit.audit_repo(r)
                 self.assertTrue(len(aud_errs) >= 1, (bad_bytes, aud_errs))
+
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            sdir = r / "skills" / "demo"
+            sdir.mkdir(parents=True)
+            (sdir / "SKILL.md").write_text("---\nname: demo\ndescription: Demo\n---\nBody\n", encoding="utf-8")
+            (r / ".batten").mkdir()
+            (r / ".batten" / "skill-policy.json").write_bytes(b"\x80")
+            _, _, l_errs = skills.generate_skills_lock(r)
+            self.assertTrue(len(l_errs) >= 1)
+            self.assertEqual((r / ".batten" / "skill-policy.json").read_bytes(), b"\x80")
 
         with tempfile.TemporaryDirectory() as td:
             r = Path(td)
@@ -1763,7 +1780,8 @@ class TestBattenV6(unittest.TestCase):
             self.assertTrue(len(l_errs) >= 1)
             doc = doctor.run_doctor(r)
             self.assertFalse(doc["ok"])
-            _ = audit.audit_repo_detailed(r)  # must not raise
+            aud_errs = audit.audit_repo(r)
+            self.assertTrue(any("SKILL.md" in e for e in aud_errs), aud_errs)
 
         # 8. YAML frontmatter type safety & check/lock/pack parity + GitHub/doctor warning surfacing + --version
         p_ver = subprocess.run(

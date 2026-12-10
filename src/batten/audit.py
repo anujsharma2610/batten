@@ -438,7 +438,19 @@ def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
         sfile = sdir / "SKILL.md"
         if not sfile.exists():
             continue
-        fm, _ = parse_skill_frontmatter(sfile)
+        fm, fm_errs = parse_skill_frontmatter(sfile)
+        if fm is None and any("unreadable" in e or "invalid UTF-8" in e for e in fm_errs):
+            rel_f = sfile.relative_to(root).as_posix()
+            findings.append(
+                {
+                    "rule_id": "BATTEN-SEC-010",
+                    "severity": "error",
+                    "file": rel_f,
+                    "line": 1,
+                    "message": f"SECURITY {rel_f}:1: unreadable or invalid UTF-8 SKILL.md manifest",
+                }
+            )
+            continue
         fm = fm or {}
         has_scripts = (sdir / "scripts").exists()
         if has_scripts and "allowed-tools" not in fm:

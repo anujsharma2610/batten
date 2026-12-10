@@ -1618,6 +1618,9 @@ def check_skills_lock(root: Path) -> list[str]:
 def generate_skills_lock(root: Path, source_label: str = "local", out_path: Path | None = None) -> tuple[Path, int, list[str]]:
     """Generate/update closed-inventory skill policy for all discovered skills in root."""
     lock_path = out_path or (root / ".batten" / "skill-policy.json")
+    _, _, _, existing_policy_errs = load_skill_policy(root)
+    if existing_policy_errs:
+        return lock_path, 0, existing_policy_errs
     validation_errs, _ = check_skills(root)
     if validation_errs:
         return lock_path, 0, validation_errs
@@ -3381,7 +3384,19 @@ def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
         sfile = sdir / "SKILL.md"
         if not sfile.exists():
             continue
-        fm, _ = parse_skill_frontmatter(sfile)
+        fm, fm_errs = parse_skill_frontmatter(sfile)
+        if fm is None and any("unreadable" in e or "invalid UTF-8" in e for e in fm_errs):
+            rel_f = sfile.relative_to(root).as_posix()
+            findings.append(
+                {
+                    "rule_id": "BATTEN-SEC-010",
+                    "severity": "error",
+                    "file": rel_f,
+                    "line": 1,
+                    "message": f"SECURITY {rel_f}:1: unreadable or invalid UTF-8 SKILL.md manifest",
+                }
+            )
+            continue
         fm = fm or {}
         has_scripts = (sdir / "scripts").exists()
         if has_scripts and "allowed-tools" not in fm:
