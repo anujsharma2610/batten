@@ -2070,5 +2070,174 @@ class TestBattenV6(unittest.TestCase):
             self.assertTrue(any("symlinked config directory" in e for e in dir_sym_errs), dir_sym_errs)
 
 
+    def test_v13_pretag_and_hardening_fixes(self) -> None:
+        from batten import intent
+
+        # 1. Config typo / unrelated static error MUST NOT skip bound invariant verifiers; invalid --diff MUST skip with reason
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "src").mkdir()
+            (r / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            marker = r / "verifier_ran.txt"
+            write_marker = r / "write_marker.py"
+            write_marker.write_text(
+                f"open({str(marker)!r}, 'w', encoding='utf-8').write('ok')\n",
+                encoding="utf-8",
+            )
+            intent.create_invariant(
+                r,
+                inv_id="gate.runs-on-config-err",
+                applies_to=["src/**/*.py"],
+                verify=[f"cmd: {sys.executable} {write_marker}"],
+                summary="Verifier still runs when config has an unrelated typo.",
+                status="active",
+            )
+            (r / ".batten").mkdir(exist_ok=True)
+            (r / ".batten" / "config.json").write_text('{"max_active_skill": 30}\n', encoding="utf-8")
+
+            p_cfg_err = subprocess.run(
+                [sys.executable, str(BATTEN_BIN), "--root", td, "check", "--verify-invariants", "--json"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_cfg_err.returncode, 1)
+            cfg_obj = json.loads(p_cfg_err.stdout)
+            self.assertFalse(cfg_obj["ok"])
+            self.assertEqual(cfg_obj["verifiers_run"], 1)
+            self.assertIsNone(cfg_obj["verifiers_skipped_reason"])
+            self.assertTrue(marker.exists(), "bound verifier should still execute despite unrelated config error")
+
+            # Invalid --diff MUST skip verifiers and populate verifiers_skipped_reason
+            marker.unlink()
+            (r / ".batten" / "config.json").unlink()
+            subprocess.run(["git", "init", "-q"], cwd=td, check=True)
+            p_bad_diff = subprocess.run(
+                [sys.executable, str(BATTEN_BIN), "--root", td, "check", "--diff", "no-such-ref-123", "--verify-invariants", "--json"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_bad_diff.returncode, 1)
+            diff_obj = json.loads(p_bad_diff.stdout)
+            self.assertEqual(diff_obj["verifiers_run"], 0)
+            self.assertIsNotNone(diff_obj["verifiers_skipped_reason"])
+            self.assertFalse(marker.exists())
+
+        # 2. BATTEN_BASE_REF and BATTEN_MERGE_BASE MUST point to merge_base_sha (not advanced main tip) + BATTEN_HEAD_SHA
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=td, check=True)
+            (r / "src").mkdir()
+            (r / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "m0"], cwd=td, check=True)
+            m0_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+            main_branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+
+            # Corrupted git index MUST cause working-tree resolve_git_changeset(r, None) to fail closed
+            idx_path = r / ".git" / "index"
+            saved_idx = idx_path.read_bytes()
+            try:
+                idx_path.write_bytes(b"CORRUPT_GIT_INDEX")
+                _, wt_err = intent.resolve_git_changeset(r, None)
+                self.assertIsNotNone(wt_err)
+                self.assertIn("git diff HEAD failed", wt_err)
+            finally:
+                idx_path.write_bytes(saved_idx)
+
+            # Create feature branch from m0, then advance main to m1
+            subprocess.run(["git", "checkout", "-q", "-b", "feat"], cwd=td, check=True)
+            subprocess.run(["git", "checkout", "-q", main_branch], cwd=td, check=True)
+            (r / "main_only.txt").write_text("main advanced\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "m1"], cwd=td, check=True)
+            m1_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+            self.assertNotEqual(m0_sha, m1_sha)
+
+            # Switch back to feat, commit a change and invariant that captures env vars
+            subprocess.run(["git", "checkout", "-q", "feat"], cwd=td, check=True)
+            env_capture = Path(td) / "env_capture.json"
+            helper = Path(td) / "cap_env.py"
+            helper.write_text(
+                "import json, os\n"
+                f"open({str(env_capture)!r}, 'w', encoding='utf-8').write(json.dumps({{"
+                "'base_ref': os.environ.get('BATTEN_BASE_REF'), "
+                "'merge_base': os.environ.get('BATTEN_MERGE_BASE'), "
+                "'head_sha': os.environ.get('BATTEN_HEAD_SHA')"
+                "}))\n",
+                encoding="utf-8",
+            )
+            (r / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+            intent.create_invariant(
+                r,
+                inv_id="env.merge-base",
+                applies_to=["src/**/*.py"],
+                verify=[f"cmd: {sys.executable} {helper}"],
+                summary="Verifies BATTEN_BASE_REF uses merge base.",
+                status="active",
+            )
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "f1"], cwd=td, check=True)
+            f1_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+
+            errs, run_n = intent.run_bound_invariant_verifiers_detailed(r, diff_ref=m1_sha)
+            self.assertEqual(errs, [], errs)
+            self.assertEqual(run_n, 1)
+            captured = json.loads(env_capture.read_text(encoding="utf-8"))
+            self.assertEqual(captured["base_ref"], m0_sha)
+            self.assertEqual(captured["merge_base"], m0_sha)
+            self.assertEqual(captured["head_sha"], f1_sha)
+
+        # 3. shell-guard hardening: allow --force-with-lease & safe rm, block -f / --force / +refspec / rm variants / clean -fdx / prisma reset / reset --hard
+        for safe_cmd in (
+            "git push --force-with-lease",
+            "git push origin feat --force-with-lease",
+            "rm -rf dist/tmp",
+            "rm -f foo.txt",
+            "ls -la",
+        ):
+            self.assertFalse(hooks._is_dangerous_shell_command(safe_cmd), f"should allow: {safe_cmd}")
+        for bad_cmd in (
+            "git push -f",
+            "git push origin main --force",
+            "git push origin +main",
+            "rm -rf /",
+            "rm -fr /",
+            "rm -rf ~",
+            "rm -r -f .",
+            "rm -rf *",
+            "git clean -fdx",
+            "npx prisma migrate reset --force",
+            "git reset --hard HEAD~1",
+        ):
+            self.assertTrue(hooks._is_dangerous_shell_command(bad_cmd), f"should block: {bad_cmd}")
+
+        # 4. Risk-tier token matching (no substring false positives on AuthorCard.tsx / docs/william.md)
+        self.assertEqual(evidence.classify_risk_tier(["AuthorCard.tsx"]), "medium")
+        self.assertEqual(evidence.classify_risk_tier(["docs/william.md"]), "low")
+        self.assertEqual(evidence.classify_risk_tier(["src/auth/login.ts"]), "high")
+        self.assertEqual(evidence.classify_risk_tier(["src/AuthService.ts"]), "high")
+        self.assertEqual(evidence.classify_risk_tier(["src/iam/policy.ts"]), "critical")
+        self.assertEqual(evidence.classify_risk_tier(["src/IamPolicy.ts"]), "critical")
+
+        # 5. Test-file matching (rejects docs/non-test substrings, accepts real test files)
+        for non_test in (
+            "docs/specs/api.md",
+            "docs/auth-testing-standard.md",
+            "src/latest.ts",
+            "scripts/mint_test_jwt.js",
+        ):
+            self.assertFalse(verify._is_test_file(non_test), f"should not be test file: {non_test}")
+        for real_test in (
+            "tests/test_auth.py",
+            "src/auth/login.test.ts",
+            "src/auth/login.spec.tsx",
+            "src/__tests__/app.tsx",
+            "pkg/auth_test.go",
+        ):
+            self.assertTrue(verify._is_test_file(real_test), f"should be test file: {real_test}")
+
+
 if __name__ == "__main__":
     unittest.main()

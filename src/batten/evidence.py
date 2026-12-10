@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -130,17 +131,36 @@ def compute_diff_digest(root: Path, base_ref: str | None = None) -> tuple[str, s
     return "working-tree", h.hexdigest(), files
 
 
+def _path_matches_risk_pattern(rel_path: str, pat: str) -> bool:
+    """Match risk patterns by exact path/prefix or whole CamelCase/delimiter-split tokens (never raw substrings)."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    low = norm.lower()
+    pat_low = pat.lower()
+    if "/" in pat_low:
+        if pat_low.endswith("/"):
+            return low.startswith(pat_low) or f"/{pat_low}" in low
+        return low == pat_low or low.endswith(f"/{pat_low}")
+    if "." in pat_low:
+        return low == pat_low or low.endswith(f"/{pat_low}")
+    for part in norm.split("/"):
+        camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", part)
+        tokens = [t for t in re.split(r"[^a-z0-9]+", camel_split.lower()) if t]
+        if pat_low in tokens:
+            return True
+    return False
+
+
 def classify_risk_tier(changed_files: list[str]) -> str:
     """Linear-style risk-tiered review classification over ALL changed files."""
     if not changed_files:
         return "low"
-    lower_files = [f.lower() for f in changed_files]
-    for f in lower_files:
-        if any(pat in f for pat in CRITICAL_RISK_PATTERNS):
+    for f in changed_files:
+        if any(_path_matches_risk_pattern(f, pat) for pat in CRITICAL_RISK_PATTERNS):
             return "critical"
-    for f in lower_files:
-        if any(pat in f for pat in HIGH_RISK_PATTERNS):
+    for f in changed_files:
+        if any(_path_matches_risk_pattern(f, pat) for pat in HIGH_RISK_PATTERNS):
             return "high"
+    lower_files = [f.replace("\\", "/").lower() for f in changed_files]
     if all(f.endswith((".md", ".txt", ".json")) or "/tests/" in f or f.startswith("tests/") for f in lower_files):
         return "low"
     return "medium"

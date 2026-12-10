@@ -52,25 +52,32 @@ def run_check_suite(
 
     norm_diff, norm_err = normalize_diff_ref(diff_ref)
     preloaded_changeset: dict[str, Any] | None = None
+    diff_gate_err: str | None = None
     if norm_err:
+        diff_gate_err = norm_err
         errors.append(norm_err)
     elif norm_diff is not None:
         changeset, diff_err = resolve_git_changeset(root, norm_diff)
         if diff_err:
+            diff_gate_err = diff_err
             errors.append(diff_err)
         else:
             preloaded_changeset = changeset
             errors.extend(check_tests_not_weakened(root, changeset["merge_base_sha"], changeset["head_sha"]))
 
     verifiers_run = 0
-    if verify_invariants and not errors:
-        v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
-            root,
-            diff_ref=norm_diff,
-            preloaded_invariants=invariants,
-            preloaded_changeset=preloaded_changeset,
-        )
-        errors.extend(v_errs)
+    verifiers_skipped_reason: str | None = None
+    if verify_invariants:
+        if diff_gate_err:
+            verifiers_skipped_reason = diff_gate_err
+        else:
+            v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
+                root,
+                diff_ref=norm_diff,
+                preloaded_invariants=invariants,
+                preloaded_changeset=preloaded_changeset,
+            )
+            errors.extend(v_errs)
 
     return {
         "ok": not errors,
@@ -78,7 +85,29 @@ def run_check_suite(
         "notes": notes,
         "invariants_checked": len(invariants),
         "verifiers_run": verifiers_run,
+        "verifiers_skipped_reason": verifiers_skipped_reason,
     }
+
+
+_NON_CODE_DOC_EXTS = {".md", ".mdx", ".txt", ".rst", ".json", ".yml", ".yaml", ".toml", ".ini", ".cfg"}
+_TEST_DIR_NAMES = {"test", "tests", "__tests__", "spec", "specs"}
+_TEST_FILENAME_RE = re.compile(
+    r"(?:^test_[^/]+\.py$|_test\.(?:py|go|rs)$|\.(?:test|spec)\.[a-z0-9]+$|(?:Test|Tests|Spec)\.(?:java|kt|scala|cs|swift)$)",
+    re.IGNORECASE,
+)
+
+
+def _is_test_file(rel_path: str) -> bool:
+    """Return True if rel_path matches standard source test file/directory conventions (excludes docs)."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if not norm:
+        return False
+    p = Path(norm)
+    if p.suffix.lower() in _NON_CODE_DOC_EXTS:
+        return False
+    if any(part.lower() in _TEST_DIR_NAMES for part in p.parts[:-1]):
+        return True
+    return bool(_TEST_FILENAME_RE.search(p.name))
 
 
 def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = None) -> list[str]:
@@ -116,7 +145,7 @@ def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = N
             continue
         if line.startswith("+++ /dev/null") or line.startswith("--- /dev/null"):
             continue
-        is_test_file = bool(re.search(r"(test|spec)", current_file, re.IGNORECASE))
+        is_test_file = _is_test_file(current_file)
         if line.startswith("+") and not line.startswith("+++"):
             content = line[1:]
             for pat, msg in weak_patterns:

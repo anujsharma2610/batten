@@ -15,9 +15,55 @@ VALID_PHASES = {"pre_shell", "pre_write", "post_edit", "pre_stop", "git_pre_comm
 VALID_TARGETS = {"claude", "codex", "gemini", "cursor", "copilot", "windsurf", "kiro", "git"}
 
 DANGEROUS_SHELL_RE = re.compile(
-    r"(\brm\s+-rf\s+/|\bgit\s+push\s+--force\b|\bgit\s+reset\s+--hard\b|\bcurl\s+[^|]+\|\s*(ba)?sh|\bdd\s+if=|\bmkfs\.)",
+    r"(\bgit\s+reset\s+--hard\b|\b(?:curl|wget)\s+[^|]+\|\s*(?:ba)?sh\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+migrate\s+reset\b)",
     re.IGNORECASE,
 )
+_GIT_PUSH_FORCE_RE = re.compile(
+    r"\bgit\s+push\b[^;&|\n]*(?:(?<!\S)--force(?![-\w])|(?<!\S)-[a-zA-Z]*f[a-zA-Z]*(?!\S)|(?<!\S)\+[^\s;&|]+)",
+    re.IGNORECASE,
+)
+_GIT_CLEAN_FDX_RE = re.compile(
+    r"\bgit\s+clean\b[^;&|\n]*(?:(?<!\S)-[a-zA-Z]*f[a-zA-Z]*d[a-zA-Z]*x|(?<!\S)-[a-zA-Z]*f[a-zA-Z]*x[a-zA-Z]*d|(?<!\S)-[a-zA-Z]*d[a-zA-Z]*f[a-zA-Z]*x|(?<!\S)-[a-zA-Z]*d[a-zA-Z]*x[a-zA-Z]*f|(?<!\S)-[a-zA-Z]*x[a-zA-Z]*f[a-zA-Z]*d|(?<!\S)-[a-zA-Z]*x[a-zA-Z]*d[a-zA-Z]*f)",
+    re.IGNORECASE,
+)
+_RM_CMD_SEGMENT_RE = re.compile(r"\brm\b([^;&|\n]*)", re.IGNORECASE)
+_RM_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "~/*", ".", "./", "*", ".."}
+
+
+def _is_dangerous_shell_command(cmd: str) -> bool:
+    """Detect common destructive shell commands while permitting safe workflows like --force-with-lease."""
+    if DANGEROUS_SHELL_RE.search(cmd):
+        return True
+    if _GIT_PUSH_FORCE_RE.search(cmd):
+        return True
+    if _GIT_CLEAN_FDX_RE.search(cmd):
+        return True
+    for m in _RM_CMD_SEGMENT_RE.finditer(cmd):
+        tokens = m.group(1).split()
+        has_r = False
+        has_f = False
+        targets: list[str] = []
+        parsing_opts = True
+        for tok in tokens:
+            if parsing_opts and tok == "--":
+                parsing_opts = False
+                continue
+            if parsing_opts and tok.startswith("--"): 
+                if tok == "--recursive":
+                    has_r = True
+                elif tok == "--force":
+                    has_f = True
+            elif parsing_opts and tok.startswith("-") and len(tok) > 1:
+                flags = tok[1:]
+                if "r" in flags or "R" in flags:
+                    has_r = True
+                if "f" in flags:
+                    has_f = True
+            else:
+                targets.append(tok.strip("\"'"))
+        if has_r and has_f and any(t in _RM_DANGEROUS_TARGETS for t in targets):
+            return True
+    return False
 SENSITIVE_FILE_BASENAMES = {
     ".env",
     "id_rsa",
@@ -682,7 +728,7 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
         )
         if not isinstance(shell_cmd, str) or not shell_cmd.strip():
             return _deny(adapter, "Missing shell command in pre_shell payload (fail-closed).", phase=phase)
-        if DANGEROUS_SHELL_RE.search(shell_cmd):
+        if _is_dangerous_shell_command(shell_cmd):
             return _deny(adapter, f"Blocked dangerous shell command: {shell_cmd}", phase=phase)
 
     # Built-in pre_write / post_edit guards
