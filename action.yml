@@ -1,5 +1,5 @@
 name: Batten Check
-description: Run deterministic Batten checks (executable invariants, closed skill inventory, strict 6-key SKILL.md, AGENTS.md budget, security audit, and tests-not-weakened).
+description: Run deterministic Batten checks: executable invariants, SKILL.md policies, AGENTS.md budgets, and security audits.
 branding:
   icon: shield
   color: blue
