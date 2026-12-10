@@ -1,4 +1,4 @@
-"""Unified CLI entrypoint for Batten v0.9."""
+"""Unified CLI entrypoint for Batten."""
 from __future__ import annotations
 
 import argparse
@@ -11,6 +11,7 @@ from . import __version__
 from .audit import audit_repo_detailed, format_audit_sarif
 from .bundle import build_single_file_bundle
 from .context import check_context, compile_agents_md
+from .doctor import format_doctor_terminal, run_doctor
 from .evidence import collect_evidence, render_evidence_markdown, sign_evidence, verify_evidence
 from .hooks import compile_hooks, dispatch_hook
 from .intent import (
@@ -30,6 +31,75 @@ from .shed import analyze_shedding
 from .skills import check_skills, check_skills_lock, generate_skills_lock
 from .verify import check_tests_not_weakened, evaluate_verdict_gate, init_handoff, run_silent, validate_handoff
 from .worktree import acquire_lease, list_leases, release_lease
+
+
+def _detect_preset(root: Path) -> str:
+    if (root / "prisma").is_dir() and (root / "package.json").is_file():
+        return "nestjs-prisma"
+    if (root / "app.json").is_file() and (root / "package.json").is_file():
+        return "expo-rn"
+    if (root / "pyproject.toml").is_file() or (root / "requirements.txt").is_file():
+        return "python"
+    if (root / "package.json").is_file():
+        return "node-ts"
+    if (root / "go.mod").is_file():
+        return "go"
+    if (root / "Cargo.toml").is_file():
+        return "rust"
+    return "generic"
+
+
+def _apply_init_preset(root: Path, preset: str, created: list[str]) -> None:
+    hooks_file = root / "hooks.yaml"
+    if not hooks_file.exists():
+        hooks_file.write_text(
+            "version: 1\n"
+            "hooks:\n"
+            "  - id: block-dangerous-shell\n"
+            "    phase: pre_shell\n"
+            "    command: builtin:shell-guard\n"
+            "    fail_closed: true\n"
+            "    targets: [claude, codex, gemini, cursor, copilot, windsurf, kiro]\n\n"
+            "  - id: block-secret-writes\n"
+            "    phase: pre_write\n"
+            "    command: builtin:secret-guard\n"
+            "    fail_closed: true\n"
+            "    targets: [claude, codex, gemini, cursor, copilot, windsurf, kiro]\n\n"
+            "  - id: batten-check\n"
+            "    phase: pre_stop\n"
+            "    command: batten check\n"
+            "    fail_closed: false\n"
+            "    targets: [claude, codex, gemini, cursor, copilot, kiro]\n",
+            encoding="utf-8",
+        )
+        created.append("hooks.yaml")
+
+    preset_invariants: dict[str, list[tuple[str, list[str], list[str], str]]] = {
+        "python": [
+            ("tests.unit-suite", ["src/**/*.py", "tests/**/*.py"], ["cmd: python3 -m unittest discover -s tests"], "All Python unit tests must pass without skipped or weakened assertions."),
+        ],
+        "node-ts": [
+            ("build.typecheck", ["src/**/*.ts", "src/**/*.tsx", "tsconfig.json"], ["cmd: npm run typecheck"], "TypeScript compilation must pass with zero errors."),
+        ],
+        "nestjs-prisma": [
+            ("db.additive-migrations", ["prisma/**/*.prisma", "prisma/migrations/**"], ["cmd: npx prisma validate"], "Prisma schema and migrations must validate cleanly and stay additive."),
+        ],
+        "expo-rn": [
+            ("ui.typecheck", ["app/**/*.tsx", "components/**/*.tsx", "src/**/*.tsx"], ["cmd: npx tsc --noEmit"], "Expo/React Native TypeScript check must pass cleanly."),
+        ],
+        "go": [
+            ("tests.go-test", ["**/*.go", "go.mod"], ["cmd: go test ./..."], "Go test suite must pass cleanly."),
+        ],
+        "rust": [
+            ("tests.cargo-test", ["src/**/*.rs", "Cargo.toml"], ["cmd: cargo test"], "Cargo test suite must pass cleanly."),
+        ],
+    }
+    for inv_id, applies, verify, summary in preset_invariants.get(preset, []):
+        try:
+            p = create_invariant(root, inv_id=inv_id, applies_to=applies, verify=verify, summary=summary, status="draft")
+            created.append(p.relative_to(root).as_posix())
+        except FileExistsError:
+            pass
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -65,6 +135,26 @@ def cmd_init(args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
         created.append(".gemini/settings.json")
+
+    all_harnesses = getattr(args, "all_harnesses", False)
+    if getattr(args, "with_copilot", False) or all_harnesses:
+        cop_md = root / ".github" / "copilot-instructions.md"
+        if not cop_md.exists():
+            cop_md.parent.mkdir(parents=True, exist_ok=True)
+            cop_md.write_text("Follow all engineering rules and commands defined in `AGENTS.md` and `batten/invariants/`.\n", encoding="utf-8")
+            created.append(".github/copilot-instructions.md")
+
+    if getattr(args, "with_junie", False) or all_harnesses:
+        junie_md = root / ".junie" / "guidelines.md"
+        if not junie_md.exists():
+            junie_md.parent.mkdir(parents=True, exist_ok=True)
+            junie_md.write_text("Follow all engineering rules and commands defined in `AGENTS.md` and `batten/invariants/`.\n", encoding="utf-8")
+            created.append(".junie/guidelines.md")
+
+    preset = getattr(args, "preset", None)
+    if preset:
+        resolved_preset = _detect_preset(root) if preset == "auto" else preset
+        _apply_init_preset(root, resolved_preset, created)
 
     receipt_path = root / ".batten" / "receipt.json"
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -266,6 +356,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    report = run_doctor(root)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_doctor_terminal(report))
+    return 0 if report["ok"] else 1
+
+
 def cmd_evidence(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     if args.ev_cmd == "collect":
@@ -462,18 +562,26 @@ def main() -> int:
     parser.add_argument("--root", default=".", help="Repository root directory")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_init = sub.add_parser("init", help="Initialize AGENTS.src.md, CLAUDE.md, and .gemini/settings.json")
+    p_init = sub.add_parser("init", help="Initialize AGENTS.src.md, harness pointers, and optional stack presets")
+    p_init.add_argument("--preset", choices=["auto", "python", "node-ts", "nestjs-prisma", "expo-rn", "go", "rust"], default=None, help="Scaffold starter hooks.yaml and stack-tailored invariants")
+    p_init.add_argument("--with-copilot", action="store_true", help="Also create .github/copilot-instructions.md pointer")
+    p_init.add_argument("--with-junie", action="store_true", help="Also create .junie/guidelines.md pointer")
+    p_init.add_argument("--all-harnesses", action="store_true", help="Scaffold pointers for Claude, Gemini, GitHub Copilot, and JetBrains Junie")
     p_init.set_defaults(func=cmd_init)
 
-    p_comp = sub.add_parser("compile", help="Compile AGENTS.src.md and hooks.yaml (Claude, Codex, Gemini, Cursor, Lefthook)")
+    p_comp = sub.add_parser("compile", help="Compile AGENTS.src.md and hooks.yaml (Claude, Codex, Gemini, Cursor, Copilot, Windsurf, Kiro, Lefthook)")
     p_comp.add_argument("--hooks-out", default=None)
     p_comp.set_defaults(func=cmd_compile)
 
     p_hk = sub.add_parser("hook", help="Fail-closed stdlib Python hook dispatcher (no Bash/jq required)")
-    p_hk.add_argument("phase", choices=["pre_shell", "post_edit", "pre_stop", "git_pre_commit"])
-    p_hk.add_argument("--adapter", choices=["claude", "codex", "cursor", "gemini"], required=True)
+    p_hk.add_argument("phase", choices=["pre_shell", "pre_write", "post_edit", "pre_stop", "git_pre_commit"])
+    p_hk.add_argument("--adapter", choices=["claude", "codex", "cursor", "gemini", "copilot", "windsurf", "kiro"], required=True)
     p_hk.add_argument("command", nargs="*")
     p_hk.set_defaults(func=cmd_hook)
+
+    p_doc = sub.add_parser("doctor", help="Inspect environment, harness hook wiring, compile drift, invariants, and leases")
+    p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_doc.set_defaults(func=cmd_doctor)
 
     p_ctx = sub.add_parser("context", help="Return glob-scoped active invariants or --prime session snapshot")
     p_ctx.add_argument("paths", nargs="*", help="Target file paths (defaults to git diff when omitted)")

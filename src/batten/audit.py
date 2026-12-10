@@ -148,7 +148,7 @@ def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
             if fp.is_file():
                 _scan_text_file(root, fp, findings)
 
-    # 2. Scan repo hooks (hooks.yaml, native hook configs, and scripts/hooks/)
+    # 2. Scan repo hooks (hooks.yaml, native hook configs across all supported harnesses, and scripts/hooks/)
     hook_files = [
         root / "hooks.yaml",
         root / ".claude" / "settings.json",
@@ -158,8 +158,12 @@ def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
         root / ".gemini" / "settings.json",
         root / ".gemini" / "settings.hooks.json",
         root / ".cursor" / "hooks.json",
+        root / ".windsurf" / "hooks.json",
         root / "lefthook.yml",
     ]
+    for hook_dir in (root / ".github" / "hooks", root / ".kiro" / "hooks"):
+        if hook_dir.is_dir():
+            hook_files.extend(sorted(hook_dir.glob("*.json")))
     for hf in hook_files:
         if hf.is_file() and not hf.is_symlink():
             _scan_text_file(root, hf, findings)
@@ -169,11 +173,21 @@ def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
             if fp.is_file() and not fp.is_symlink():
                 _scan_text_file(root, fp, findings)
 
-    # 2b. Scan context & invariant docs for prompt injection, hidden bidi/zero-width Unicode, and >1 MB padding
-    doc_candidates: list[Path] = [root / "AGENTS.src.md", root / "AGENTS.md"]
-    inv_dir = root / "batten" / "invariants"
-    if inv_dir.is_dir():
-        doc_candidates.extend(sorted(inv_dir.rglob("*.md")))
+    # 2b. Scan context, instruction, & invariant docs for prompt injection, hidden bidi/zero-width Unicode, and >1 MB padding
+    doc_candidates: list[Path] = [
+        root / "AGENTS.src.md",
+        root / "AGENTS.md",
+        root / ".github" / "copilot-instructions.md",
+        root / ".junie" / "guidelines.md",
+    ]
+    for doc_dir, pattern in (
+        (root / "batten" / "invariants", "*.md"),
+        (root / ".github" / "instructions", "*.instructions.md"),
+        (root / ".windsurf" / "rules", "*.md"),
+        (root / ".kiro" / "steering", "*.md"),
+    ):
+        if doc_dir.is_dir():
+            doc_candidates.extend(sorted(doc_dir.rglob(pattern)))
     doc_only_rules = {"BATTEN-SEC-004", "BATTEN-SEC-005", "BATTEN-SEC-009"}
     for dp in doc_candidates:
         if dp.is_file() and not dp.is_symlink():

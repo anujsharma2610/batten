@@ -18,6 +18,7 @@ MODULE_ORDER = [
     "worktree.py",
     "readiness.py",
     "evidence.py",
+    "doctor.py",
     "bundle.py",
     "cli.py",
 ]
