@@ -368,6 +368,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             "notes": notes,
             "invariants_checked": result.get("invariants_checked", 0),
             "verifiers_run": result.get("verifiers_run", 0),
+            "verifiers_skipped_reason": result.get("verifiers_skipped_reason"),
         }
         print(json.dumps(payload, indent=2))
         return 1 if errors else 0
@@ -727,7 +728,7 @@ def main() -> int:
     p_is.set_defaults(func=cmd_intent)
 
     p_chk = sub.add_parser("check", help="Run all deterministic Batten checks (invariants, closed skill inventory, AGENTS.md, LLP, DESIGN.md)")
-    p_chk.add_argument("--diff", default=None, help="Git base ref for tests-not-weakened diff check")
+    p_chk.add_argument("--diff", default=None, help="Git base ref for merge-base..HEAD diff scope (tests-not-weakened and invariant verifiers)")
     p_chk.add_argument("--verify-invariants", action="store_true", help="Execute bound verify: tests/commands for active invariants")
     p_chk.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_chk.add_argument("--output-format", choices=["text", "github"], default=None, help="Output format (text or GitHub Actions annotations)")

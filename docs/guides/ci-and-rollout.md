@@ -19,22 +19,23 @@ batten audit --json
 
 ### Fail-Closed Diff Guarantees
 - `--diff <ref>` must resolve to a valid commit with a common merge base with `HEAD`. Shallow clones without merge-base history fail closed rather than silently skipping checks (`fetch-depth: 0` in GitHub Actions).
-- Both `check_tests_not_weakened` and invariant verifier selection evaluate the exact same `merge_base..HEAD` range.
+- Both `check_tests_not_weakened` and invariant verifier selection evaluate the exact same committed `merge_base..HEAD` range. Note: `--diff <ref>` inspects committed changes only; omit `--diff` locally to evaluate uncommitted working-tree edits.
 
 ## 2. Writing Diff-Scoped Verifiers with `BATTEN_CHANGESET_FILE`
 
 Every bound invariant verifier (`cmd:` or `tests/file.py::test_name`) automatically receives:
 - `BATTEN_CHANGESET_FILE`: path to a temporary JSON manifest describing the exact changeset (cleaned up automatically when the check finishes).
-- `BATTEN_BASE_REF`: resolved base commit SHA (when available).
+- `BATTEN_BASE_REF` and `BATTEN_MERGE_BASE`: resolved merge-base commit SHA (`merge_base_sha`, safe even when `main` advances ahead of a PR branch).
+- `BATTEN_HEAD_SHA`: resolved `HEAD` commit SHA.
 
-Example manifest (`schema_version: 1`):
+Example manifest (`schema_version: 1`, when `origin/main` has advanced past the PR's merge base):
 
 ```json
 {
   "schema_version": 1,
   "mode": "diff",
   "base_ref": "origin/main",
-  "base_sha": "a1b2c3...",
+  "base_sha": "f9e8d7...",
   "merge_base_sha": "a1b2c3...",
   "head_sha": "d4e5f6...",
   "added": ["prisma/migrations/20261212_add_col/migration.sql"],

@@ -716,17 +716,20 @@ def resolve_git_changeset(root: Path, diff_ref: str | None) -> tuple[dict[str, A
         }, None
     head_sha = p_head.stdout.strip()
     p_diff = subprocess.run(["git", "diff", "--name-status", "-z", "HEAD"], cwd=str(root), capture_output=True)
-    added, modified, deleted, renamed, all_changed = (
-        _parse_git_name_status_z(p_diff.stdout) if p_diff.returncode == 0 else ([], [], [], [], [])
-    )
+    if p_diff.returncode != 0:
+        detail = p_diff.stderr.decode("utf-8", errors="replace").strip()
+        return {}, f"git diff HEAD failed: {detail or 'non-zero exit'}"
+    added, modified, deleted, renamed, all_changed = _parse_git_name_status_z(p_diff.stdout)
     p_untracked = subprocess.run(
         ["git", "ls-files", "--others", "--exclude-standard", "-z"],
         cwd=str(root), capture_output=True,
     )
-    if p_untracked.returncode == 0:
-        untracked = [p.decode("utf-8", errors="surrogateescape") for p in p_untracked.stdout.split(b"\x00") if p]
-        added = sorted(set(added) | set(untracked))
-        all_changed = sorted(set(all_changed) | set(untracked))
+    if p_untracked.returncode != 0:
+        detail = p_untracked.stderr.decode("utf-8", errors="replace").strip()
+        return {}, f"git ls-files --others failed: {detail or 'non-zero exit'}"
+    untracked = [p.decode("utf-8", errors="surrogateescape") for p in p_untracked.stdout.split(b"\x00") if p]
+    added = sorted(set(added) | set(untracked))
+    all_changed = sorted(set(all_changed) | set(untracked))
     return {
         "schema_version": 1,
         "mode": "working_tree" if all_changed else "full",
@@ -936,8 +939,12 @@ def run_bound_invariant_verifiers_detailed(
                 tf.write("\n")
                 changeset_file = Path(tf.name)
             run_env["BATTEN_CHANGESET_FILE"] = str(changeset_file)
-            if changeset.get("base_sha"):
-                run_env["BATTEN_BASE_REF"] = str(changeset["base_sha"])
+            merge_base_sha = changeset.get("merge_base_sha") or changeset.get("base_sha") or ""
+            if merge_base_sha:
+                run_env["BATTEN_BASE_REF"] = str(merge_base_sha)
+                run_env["BATTEN_MERGE_BASE"] = str(merge_base_sha)
+            if changeset.get("head_sha"):
+                run_env["BATTEN_HEAD_SHA"] = str(changeset["head_sha"])
         except OSError as exc:
             return [f"failed to write BATTEN_CHANGESET_FILE: {exc}"], 0
 

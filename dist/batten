@@ -1110,17 +1110,20 @@ def resolve_git_changeset(root: Path, diff_ref: str | None) -> tuple[dict[str, A
         }, None
     head_sha = p_head.stdout.strip()
     p_diff = subprocess.run(["git", "diff", "--name-status", "-z", "HEAD"], cwd=str(root), capture_output=True)
-    added, modified, deleted, renamed, all_changed = (
-        _parse_git_name_status_z(p_diff.stdout) if p_diff.returncode == 0 else ([], [], [], [], [])
-    )
+    if p_diff.returncode != 0:
+        detail = p_diff.stderr.decode("utf-8", errors="replace").strip()
+        return {}, f"git diff HEAD failed: {detail or 'non-zero exit'}"
+    added, modified, deleted, renamed, all_changed = _parse_git_name_status_z(p_diff.stdout)
     p_untracked = subprocess.run(
         ["git", "ls-files", "--others", "--exclude-standard", "-z"],
         cwd=str(root), capture_output=True,
     )
-    if p_untracked.returncode == 0:
-        untracked = [p.decode("utf-8", errors="surrogateescape") for p in p_untracked.stdout.split(b"\x00") if p]
-        added = sorted(set(added) | set(untracked))
-        all_changed = sorted(set(all_changed) | set(untracked))
+    if p_untracked.returncode != 0:
+        detail = p_untracked.stderr.decode("utf-8", errors="replace").strip()
+        return {}, f"git ls-files --others failed: {detail or 'non-zero exit'}"
+    untracked = [p.decode("utf-8", errors="surrogateescape") for p in p_untracked.stdout.split(b"\x00") if p]
+    added = sorted(set(added) | set(untracked))
+    all_changed = sorted(set(all_changed) | set(untracked))
     return {
         "schema_version": 1,
         "mode": "working_tree" if all_changed else "full",
@@ -1330,8 +1333,12 @@ def run_bound_invariant_verifiers_detailed(
                 tf.write("\n")
                 changeset_file = Path(tf.name)
             run_env["BATTEN_CHANGESET_FILE"] = str(changeset_file)
-            if changeset.get("base_sha"):
-                run_env["BATTEN_BASE_REF"] = str(changeset["base_sha"])
+            merge_base_sha = changeset.get("merge_base_sha") or changeset.get("base_sha") or ""
+            if merge_base_sha:
+                run_env["BATTEN_BASE_REF"] = str(merge_base_sha)
+                run_env["BATTEN_MERGE_BASE"] = str(merge_base_sha)
+            if changeset.get("head_sha"):
+                run_env["BATTEN_HEAD_SHA"] = str(changeset["head_sha"])
         except OSError as exc:
             return [f"failed to write BATTEN_CHANGESET_FILE: {exc}"], 0
 
@@ -2476,9 +2483,55 @@ VALID_PHASES = {"pre_shell", "pre_write", "post_edit", "pre_stop", "git_pre_comm
 VALID_TARGETS = {"claude", "codex", "gemini", "cursor", "copilot", "windsurf", "kiro", "git"}
 
 DANGEROUS_SHELL_RE = re.compile(
-    r"(\brm\s+-rf\s+/|\bgit\s+push\s+--force\b|\bgit\s+reset\s+--hard\b|\bcurl\s+[^|]+\|\s*(ba)?sh|\bdd\s+if=|\bmkfs\.)",
+    r"(\bgit\s+reset\s+--hard\b|\b(?:curl|wget)\s+[^|]+\|\s*(?:ba)?sh\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+migrate\s+reset\b)",
     re.IGNORECASE,
 )
+_GIT_PUSH_FORCE_RE = re.compile(
+    r"\bgit\s+push\b[^;&|\n]*(?:(?<!\S)--force(?![-\w])|(?<!\S)-[a-zA-Z]*f[a-zA-Z]*(?!\S)|(?<!\S)\+[^\s;&|]+)",
+    re.IGNORECASE,
+)
+_GIT_CLEAN_FDX_RE = re.compile(
+    r"\bgit\s+clean\b[^;&|\n]*(?:(?<!\S)-[a-zA-Z]*f[a-zA-Z]*d[a-zA-Z]*x|(?<!\S)-[a-zA-Z]*f[a-zA-Z]*x[a-zA-Z]*d|(?<!\S)-[a-zA-Z]*d[a-zA-Z]*f[a-zA-Z]*x|(?<!\S)-[a-zA-Z]*d[a-zA-Z]*x[a-zA-Z]*f|(?<!\S)-[a-zA-Z]*x[a-zA-Z]*f[a-zA-Z]*d|(?<!\S)-[a-zA-Z]*x[a-zA-Z]*d[a-zA-Z]*f)",
+    re.IGNORECASE,
+)
+_RM_CMD_SEGMENT_RE = re.compile(r"\brm\b([^;&|\n]*)", re.IGNORECASE)
+_RM_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "~/*", ".", "./", "*", ".."}
+
+
+def _is_dangerous_shell_command(cmd: str) -> bool:
+    """Detect common destructive shell commands while permitting safe workflows like --force-with-lease."""
+    if DANGEROUS_SHELL_RE.search(cmd):
+        return True
+    if _GIT_PUSH_FORCE_RE.search(cmd):
+        return True
+    if _GIT_CLEAN_FDX_RE.search(cmd):
+        return True
+    for m in _RM_CMD_SEGMENT_RE.finditer(cmd):
+        tokens = m.group(1).split()
+        has_r = False
+        has_f = False
+        targets: list[str] = []
+        parsing_opts = True
+        for tok in tokens:
+            if parsing_opts and tok == "--":
+                parsing_opts = False
+                continue
+            if parsing_opts and tok.startswith("--"): 
+                if tok == "--recursive":
+                    has_r = True
+                elif tok == "--force":
+                    has_f = True
+            elif parsing_opts and tok.startswith("-") and len(tok) > 1:
+                flags = tok[1:]
+                if "r" in flags or "R" in flags:
+                    has_r = True
+                if "f" in flags:
+                    has_f = True
+            else:
+                targets.append(tok.strip("\"'"))
+        if has_r and has_f and any(t in _RM_DANGEROUS_TARGETS for t in targets):
+            return True
+    return False
 SENSITIVE_FILE_BASENAMES = {
     ".env",
     "id_rsa",
@@ -3143,7 +3196,7 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
         )
         if not isinstance(shell_cmd, str) or not shell_cmd.strip():
             return _deny(adapter, "Missing shell command in pre_shell payload (fail-closed).", phase=phase)
-        if DANGEROUS_SHELL_RE.search(shell_cmd):
+        if _is_dangerous_shell_command(shell_cmd):
             return _deny(adapter, f"Blocked dangerous shell command: {shell_cmd}", phase=phase)
 
     # Built-in pre_write / post_edit guards
@@ -3267,25 +3320,32 @@ def run_check_suite(
 
     norm_diff, norm_err = normalize_diff_ref(diff_ref)
     preloaded_changeset: dict[str, Any] | None = None
+    diff_gate_err: str | None = None
     if norm_err:
+        diff_gate_err = norm_err
         errors.append(norm_err)
     elif norm_diff is not None:
         changeset, diff_err = resolve_git_changeset(root, norm_diff)
         if diff_err:
+            diff_gate_err = diff_err
             errors.append(diff_err)
         else:
             preloaded_changeset = changeset
             errors.extend(check_tests_not_weakened(root, changeset["merge_base_sha"], changeset["head_sha"]))
 
     verifiers_run = 0
-    if verify_invariants and not errors:
-        v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
-            root,
-            diff_ref=norm_diff,
-            preloaded_invariants=invariants,
-            preloaded_changeset=preloaded_changeset,
-        )
-        errors.extend(v_errs)
+    verifiers_skipped_reason: str | None = None
+    if verify_invariants:
+        if diff_gate_err:
+            verifiers_skipped_reason = diff_gate_err
+        else:
+            v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
+                root,
+                diff_ref=norm_diff,
+                preloaded_invariants=invariants,
+                preloaded_changeset=preloaded_changeset,
+            )
+            errors.extend(v_errs)
 
     return {
         "ok": not errors,
@@ -3293,7 +3353,29 @@ def run_check_suite(
         "notes": notes,
         "invariants_checked": len(invariants),
         "verifiers_run": verifiers_run,
+        "verifiers_skipped_reason": verifiers_skipped_reason,
     }
+
+
+_NON_CODE_DOC_EXTS = {".md", ".mdx", ".txt", ".rst", ".json", ".yml", ".yaml", ".toml", ".ini", ".cfg"}
+_TEST_DIR_NAMES = {"test", "tests", "__tests__", "spec", "specs"}
+_TEST_FILENAME_RE = re.compile(
+    r"(?:^test_[^/]+\.py$|_test\.(?:py|go|rs)$|\.(?:test|spec)\.[a-z0-9]+$|(?:Test|Tests|Spec)\.(?:java|kt|scala|cs|swift)$)",
+    re.IGNORECASE,
+)
+
+
+def _is_test_file(rel_path: str) -> bool:
+    """Return True if rel_path matches standard source test file/directory conventions (excludes docs)."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if not norm:
+        return False
+    p = Path(norm)
+    if p.suffix.lower() in _NON_CODE_DOC_EXTS:
+        return False
+    if any(part.lower() in _TEST_DIR_NAMES for part in p.parts[:-1]):
+        return True
+    return bool(_TEST_FILENAME_RE.search(p.name))
 
 
 def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = None) -> list[str]:
@@ -3331,7 +3413,7 @@ def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = N
             continue
         if line.startswith("+++ /dev/null") or line.startswith("--- /dev/null"):
             continue
-        is_test_file = bool(re.search(r"(test|spec)", current_file, re.IGNORECASE))
+        is_test_file = _is_test_file(current_file)
         if line.startswith("+") and not line.startswith("+++"):
             content = line[1:]
             for pat, msg in weak_patterns:
@@ -4523,17 +4605,36 @@ def compute_diff_digest(root: Path, base_ref: str | None = None) -> tuple[str, s
     return "working-tree", h.hexdigest(), files
 
 
+def _path_matches_risk_pattern(rel_path: str, pat: str) -> bool:
+    """Match risk patterns by exact path/prefix or whole CamelCase/delimiter-split tokens (never raw substrings)."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    low = norm.lower()
+    pat_low = pat.lower()
+    if "/" in pat_low:
+        if pat_low.endswith("/"):
+            return low.startswith(pat_low) or f"/{pat_low}" in low
+        return low == pat_low or low.endswith(f"/{pat_low}")
+    if "." in pat_low:
+        return low == pat_low or low.endswith(f"/{pat_low}")
+    for part in norm.split("/"):
+        camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", part)
+        tokens = [t for t in re.split(r"[^a-z0-9]+", camel_split.lower()) if t]
+        if pat_low in tokens:
+            return True
+    return False
+
+
 def classify_risk_tier(changed_files: list[str]) -> str:
     """Linear-style risk-tiered review classification over ALL changed files."""
     if not changed_files:
         return "low"
-    lower_files = [f.lower() for f in changed_files]
-    for f in lower_files:
-        if any(pat in f for pat in CRITICAL_RISK_PATTERNS):
+    for f in changed_files:
+        if any(_path_matches_risk_pattern(f, pat) for pat in CRITICAL_RISK_PATTERNS):
             return "critical"
-    for f in lower_files:
-        if any(pat in f for pat in HIGH_RISK_PATTERNS):
+    for f in changed_files:
+        if any(_path_matches_risk_pattern(f, pat) for pat in HIGH_RISK_PATTERNS):
             return "high"
+    lower_files = [f.replace("\\", "/").lower() for f in changed_files]
     if all(f.endswith((".md", ".txt", ".json")) or "/tests/" in f or f.startswith("tests/") for f in lower_files):
         return "low"
     return "medium"
@@ -5768,6 +5869,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             "notes": notes,
             "invariants_checked": result.get("invariants_checked", 0),
             "verifiers_run": result.get("verifiers_run", 0),
+            "verifiers_skipped_reason": result.get("verifiers_skipped_reason"),
         }
         print(json.dumps(payload, indent=2))
         return 1 if errors else 0
@@ -6127,7 +6229,7 @@ def main() -> int:
     p_is.set_defaults(func=cmd_intent)
 
     p_chk = sub.add_parser("check", help="Run all deterministic Batten checks (invariants, closed skill inventory, AGENTS.md, LLP, DESIGN.md)")
-    p_chk.add_argument("--diff", default=None, help="Git base ref for tests-not-weakened diff check")
+    p_chk.add_argument("--diff", default=None, help="Git base ref for merge-base..HEAD diff scope (tests-not-weakened and invariant verifiers)")
     p_chk.add_argument("--verify-invariants", action="store_true", help="Execute bound verify: tests/commands for active invariants")
     p_chk.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_chk.add_argument("--output-format", choices=["text", "github"], default=None, help="Output format (text or GitHub Actions annotations)")

@@ -25,7 +25,7 @@ Runs all deterministic checks in static-first order:
 4. Executable invariants (`batten/invariants/`), `superseded_by` cycles, per-glob rotted-scope detection, `@batten` anchors, and bound verify symbol existence
 5. Optional `DESIGN.md` and `llp/` checks if present
 6. `--diff <ref>` fail-closed merge-base validation and tests-not-weakened check
-7. `--verify-invariants`: executes bound `verify:` tests/commands serially with `BATTEN_CHANGESET_FILE` and `BATTEN_BASE_REF` only if static checks passed (fails closed on skipped or `@unittest.expectedFailure` tests and non-executable plain-file bindings)
+7. `--verify-invariants`: executes bound `verify:` tests/commands serially with `BATTEN_CHANGESET_FILE`, `BATTEN_BASE_REF` (merge base), `BATTEN_MERGE_BASE`, and `BATTEN_HEAD_SHA` whenever diff/changeset resolution succeeds (skipped only on invalid `--diff` refs, reported via `verifiers_skipped_reason`; fails closed on skipped or `@unittest.expectedFailure` tests and non-executable plain-file bindings)
 
 `--json` and `--output-format github` are mutually exclusive (exit code `2` if combined).
 
