@@ -1717,6 +1717,7 @@ def detect_verifier_modifications(
     _PROTECTED_HOOK_FILES = {
         "hooks.yaml",
         "action.yml",
+        "action.yaml",
         "bin/batten",
         "dist/batten",
         ".claude/settings.json",
@@ -3211,6 +3212,7 @@ def compile_skill_pack(root: Path, out_dir: Path) -> list[str]:
 # === module: hooks.py ===
 """Part 5: Portable hooks.yaml IR parser, 8-target compiler (Claude, Codex, Gemini, Cursor, Copilot, Windsurf, Kiro, Lefthook), and fail-closed Python hook dispatcher."""
 
+import posixpath
 import shlex
 
 
@@ -3239,7 +3241,7 @@ _WRAPPER_VALUE_OPTS: dict[str, set[str]] = {
     "xargs": {"-I", "-J", "-L", "-n", "-P", "-s", "-E", "-d", "-a"},
     "timeout": {"-s", "-k", "--signal", "--kill-after"},
 }
-_WRAPPER_CMDS = {"sudo", "doas", "command", "env", "nohup", "time", "nice", "exec", "xargs", "timeout"}
+_WRAPPER_CMDS = {"sudo", "doas", "command", "builtin", "env", "nohup", "time", "nice", "exec", "xargs", "timeout"}
 _SHELL_INTERPRETERS = {"sh", "bash", "zsh", "dash", "ksh"}
 _DANGEROUS_HEADS = {"rm", "git", "find", "eval", "su"} | _SHELL_INTERPRETERS
 _TEXT_DATA_CMDS = {
@@ -3379,8 +3381,8 @@ def _split_shell_commands_with_ops(cmd: str) -> list[tuple[str, str]]:
                 i += 1
                 continue
             if paren_depth == 0:
-                # Preserve fd redirections like 2>&1 or >&2
-                if ch == "&" and i > 0 and cmd[i - 1] in (">", "<"):
+                # Preserve fd redirections (2>&1, >&2) and noclobber (>|)
+                if (ch == "&" and i > 0 and cmd[i - 1] in (">", "<")) or (ch == "|" and i > 0 and cmd[i - 1] == ">"):
                     buf.append(ch)
                     i += 1
                     continue
@@ -3534,11 +3536,31 @@ _PRESET_EXTRA_HEADS: dict[str, set[str]] = {
 _PKG_RUNNER_VALUE_FLAGS = {"--cwd", "-C", "--prefix", "--filter", "-F", "--dir", "--workspace", "-w"}
 
 
+_GIT_EXEC_ENV_NAME_RE = re.compile(
+    r"\b(?:GIT_SSH_COMMAND|GIT_SSH|GIT_EXTERNAL_DIFF|GIT_ASKPASS|GIT_SEQUENCE_EDITOR|"
+    r"GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|"
+    r"GIT_CONFIG_KEY_[0-9]+|GIT_CONFIG_VALUE_[0-9]+|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_DIR)\b"
+)
+_GIT_ENV_READONLY_CMDS = {"unset", "printenv", "echo", "grep", "egrep", "fgrep", "rg", "ag"}
+_GIT_INTERNAL_READONLY_CMDS = {
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag",
+    "ls", "stat", "diff", "wc", "file", "readlink", "realpath", "test", "[",
+    "echo", "printf", "git",
+}
+_GIT_INTERNAL_SUBSTR_RE = re.compile(
+    r"\.git/(?:config|hooks|info)(?:$|/|[^A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+
+
 def _is_git_internal_write_target(raw_path: str) -> bool:
     p = raw_path.strip().strip("\"'").replace("\\", "/")
+    if not p:
+        return False
+    p = posixpath.normpath(p)
     while p.startswith("./"):
         p = p[2:]
-    if not p:
+    if not p or p == ".":
         return False
     low = p.lower()
     if low in {".git/config", ".git/hooks", ".git/info"}:
@@ -3550,6 +3572,20 @@ def _is_git_internal_write_target(raw_path: str) -> bool:
     if "/.git/hooks/" in low or "/.git/info/" in low:
         return True
     return False
+
+
+def _token_mentions_git_internal_path(tok: str) -> bool:
+    if _is_git_internal_write_target(tok):
+        return True
+    if "=" in tok:
+        _, _, rhs = tok.partition("=")
+        if _is_git_internal_write_target(rhs):
+            return True
+    norm_tok = tok.replace("\\", "/")
+    norm_tok = re.sub(r"/+", "/", norm_tok)
+    while "/./" in norm_tok:
+        norm_tok = norm_tok.replace("/./", "/")
+    return bool(_GIT_INTERNAL_SUBSTR_RE.search(norm_tok))
 
 
 def _check_git_internal_redirects(seg: str) -> str | None:
@@ -3687,13 +3723,14 @@ def _check_git_config_kv(key: str, val: str, source: str) -> str | None:
     return None
 
 
-def _check_git_env_vars(env_vars: dict[str, str]) -> str | None:
+def _check_git_env_vars(env_vars: dict[str, str], *, include_generic_pager_editor: bool = True) -> str | None:
     if not env_vars:
         return None
     for var in _GIT_ALWAYS_EXEC_ENVS:
         if env_vars.get(var, "").strip():
             return f"Blocked command-executing git environment variable '{var}'"
-    for var in _GIT_PAGER_EDITOR_ENVS:
+    pager_editor_vars = _GIT_PAGER_EDITOR_ENVS if include_generic_pager_editor else {"GIT_EDITOR", "GIT_PAGER"}
+    for var in pager_editor_vars:
         if var in env_vars and not _is_benign_pager_or_editor(env_vars[var]):
             return f"Blocked non-allowlisted '{var}' value for git (allowlisted: cat, true, less, :)"
     cfg_params = env_vars.get("GIT_CONFIG_PARAMETERS", "").strip()
@@ -4159,6 +4196,12 @@ def _check_tokens_dangerous(
                 return reason
         return None
 
+    if head not in _GIT_ENV_READONLY_CMDS:
+        for tok in tokens:
+            m_env = _GIT_EXEC_ENV_NAME_RE.search(tok)
+            if m_env:
+                return f"Blocked command-executing git environment variable '{m_env.group(0)}'"
+
     if head in {"export", "declare", "typeset", "local", "readonly"}:
         exported: dict[str, str] = {}
         for a in args:
@@ -4187,17 +4230,58 @@ def _check_tokens_dangerous(
             si += 1
         return None
 
-    if head in {"tee", "cp", "mv", "install", "ln"}:
-        for a in args:
-            if a == "--" or a.startswith("-"):
+    if head == "cp":
+        cp_dests: list[str] = []
+        cp_pos: list[str] = []
+        cp_after_dd = False
+        ci = 0
+        while ci < len(args):
+            ca = args[ci]
+            if not cp_after_dd and ca == "--":
+                cp_after_dd = True
+                ci += 1
                 continue
-            if _is_git_internal_write_target(a):
-                return f"Blocked '{head}' targeting Git internal metadata ('{a}')"
-
-    if head == "dd":
+            if not cp_after_dd and ca.startswith("-"):
+                if ca in {"-t", "--target-directory"} and ci + 1 < len(args):
+                    cp_dests.append(args[ci + 1])
+                    ci += 2
+                    continue
+                if ca.startswith("--target-directory="):
+                    cp_dests.append(ca[len("--target-directory="):])
+                    ci += 1
+                    continue
+                if ca.startswith("-t") and len(ca) > 2:
+                    cp_dests.append(ca[2:])
+                    ci += 1
+                    continue
+                ci += 1
+                continue
+            cp_pos.append(ca)
+            ci += 1
+        if not cp_dests and len(cp_pos) >= 2:
+            cp_dests.append(cp_pos[-1])
+        for dest in cp_dests:
+            if _token_mentions_git_internal_path(dest):
+                return f"Blocked 'cp' targeting Git internal metadata ('{dest}')"
+    elif head == "sed":
+        sed_in_place = False
+        for sa in args:
+            if sa == "--":
+                break
+            if sa == "--in-place" or sa.startswith("--in-place="):
+                sed_in_place = True
+                break
+            if sa.startswith("-") and not sa.startswith("--") and "i" in sa[1:]:
+                sed_in_place = True
+                break
+        if sed_in_place:
+            for sa in args:
+                if _token_mentions_git_internal_path(sa):
+                    return f"Blocked 'sed -i' targeting Git internal metadata ('{sa}')"
+    elif head not in _GIT_INTERNAL_READONLY_CMDS:
         for a in args:
-            if a.startswith("of=") and _is_git_internal_write_target(a[3:]):
-                return f"Blocked 'dd' targeting Git internal metadata ('{a[3:]}')"
+            if _token_mentions_git_internal_path(a):
+                return f"Blocked '{head}' targeting Git internal metadata ('{a}')"
 
     if head == "git":
         env_reason = _check_git_env_vars(env_map)
@@ -4419,14 +4503,17 @@ def _check_shell_ast(
             reason = _check_shell_ast(ex, depth + 1, shell_guard_cfg=shell_guard_cfg)
             if reason:
                 return reason
-        if not tokens:
-            env_reason = _check_git_env_vars(env_vars)
+        head = os.path.basename(tokens[0]).lower() if tokens else ""
+        if env_vars:
+            env_reason = _check_git_env_vars(
+                env_vars,
+                include_generic_pager_editor=(not tokens or head == "git" or head in _SHELL_INTERPRETERS),
+            )
             if env_reason:
                 return env_reason
+        if not tokens:
             parsed_stages.append(([], op))
             continue
-
-        head = os.path.basename(tokens[0]).lower()
         if head not in _TEXT_DATA_CMDS and DANGEROUS_SHELL_RE.search(seg):
             return f"Blocked dangerous shell command: {seg}"
         reason = _check_tokens_dangerous(

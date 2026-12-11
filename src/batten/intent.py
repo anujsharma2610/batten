@@ -956,6 +956,7 @@ def detect_verifier_modifications(
     _PROTECTED_HOOK_FILES = {
         "hooks.yaml",
         "action.yml",
+        "action.yaml",
         "bin/batten",
         "dist/batten",
         ".claude/settings.json",
