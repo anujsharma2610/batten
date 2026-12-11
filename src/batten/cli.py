@@ -12,6 +12,7 @@ from pathlib import Path
 from . import __version__
 from .audit import audit_repo_detailed, format_audit_sarif
 from .bundle import build_single_file_bundle
+from .config import SUPPORTED_RULE_TARGETS
 from .context import compile_agents_md
 from .doctor import format_doctor_terminal, run_doctor
 from .evidence import collect_evidence, render_evidence_markdown, sign_evidence, verify_evidence
@@ -28,6 +29,7 @@ from .intent import (
 from .mcp_server import serve_mcp_stdio
 from .pack import compile_skill_pack
 from .readiness import format_status_terminal, inspect_repo_status
+from .rules import compile_invariant_rules
 from .shed import analyze_shedding
 from .skills import build_skills_report, format_skills_report_terminal, generate_skills_lock
 from .verify import evaluate_verdict_gate, init_handoff, run_check_suite, run_silent, validate_handoff
@@ -232,6 +234,15 @@ def cmd_compile(args: argparse.Namespace) -> int:
     try:
         for w in compile_hooks(root, out_dir):
             print(f"✓ compiled hooks.yaml -> {w}")
+        raw_rules = getattr(args, "rules", None)
+        rule_targets: list[str] | None = None
+        if raw_rules is not None:
+            if raw_rules == "all":
+                rule_targets = list(SUPPORTED_RULE_TARGETS)
+            else:
+                rule_targets = [t.strip() for t in raw_rules.split(",") if t.strip()]
+        for rw in compile_invariant_rules(root, targets=rule_targets):
+            print(f"✓ compiled scoped rule -> {rw}")
     except ValueError as exc:
         print(f"✗ {exc}", file=sys.stderr)
         return 1
@@ -328,6 +339,8 @@ def cmd_intent(args: argparse.Namespace) -> int:
                 verify=args.verify or [],
                 summary=args.summary or "",
                 status=args.status,
+                verify_cwd=args.verify_cwd,
+                verify_deps=args.verify_dep or [],
             )
         except (ValueError, FileExistsError) as exc:
             print(f"✗ {exc}", file=sys.stderr)
@@ -357,31 +370,49 @@ def cmd_check(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     result = run_check_suite(root, diff_ref=args.diff, verify_invariants=args.verify_invariants)
     errors: list[str] = result["errors"]
+    warnings: list[str] = result.get("warnings", [])
     notes: list[str] = result["notes"]
+    findings: list[dict[str, object]] = result.get("findings", [])
 
     if as_json:
         payload = {
             "ok": len(errors) == 0,
             "error_count": len(errors),
+            "warning_count": len(warnings),
             "note_count": len(notes),
             "errors": errors,
+            "warnings": warnings,
             "notes": notes,
+            "findings": findings,
             "invariants_checked": result.get("invariants_checked", 0),
             "verifiers_run": result.get("verifiers_run", 0),
+            "verifier_results": result.get("verifier_results", []),
+            "verifier_modifications": result.get("verifier_modifications", []),
             "verifiers_skipped_reason": result.get("verifiers_skipped_reason"),
         }
         print(json.dumps(payload, indent=2))
         return 1 if errors else 0
 
     if out_fmt == "github":
-        for n in notes:
-            print(f"::warning::{_escape_github_data(n)}")
-        for e in errors:
-            print(f"::error::{_escape_github_data(e)}")
+        for f in findings:
+            sev = str(f.get("severity", "error"))
+            gh_level = "error" if sev == "error" else "warning"
+            fpath = str(f.get("path", ""))
+            fline = f.get("line")
+            props: list[str] = []
+            if fpath:
+                props.append(f"file={_escape_github_property(fpath)}")
+            if isinstance(fline, int) and fline > 0:
+                props.append(f"line={fline}")
+            prop_str = (" " + ",".join(props)) if props else ""
+            msg = _escape_github_data(str(f.get("message", "")))
+            print(f"::{gh_level}{prop_str}::{msg}")
         return 1 if errors else 0
 
     for n in notes:
         print(f"ℹ {n}")
+    for w in warnings:
+        print(f"⚠ {w}", file=sys.stderr)
     if errors:
         for e in errors:
             print(f"✗ {e}", file=sys.stderr)
@@ -684,8 +715,9 @@ def main() -> int:
     p_init.add_argument("--all-harnesses", action="store_true", help="Scaffold pointers for Claude, Gemini, GitHub Copilot, and JetBrains Junie")
     p_init.set_defaults(func=cmd_init)
 
-    p_comp = sub.add_parser("compile", help="Compile AGENTS.src.md and hooks.yaml (Claude, Codex, Gemini, Cursor, Copilot, Windsurf, Kiro, Lefthook)")
+    p_comp = sub.add_parser("compile", help="Compile AGENTS.src.md, hooks.yaml, and native path-scoped invariant rules")
     p_comp.add_argument("--hooks-out", default=None)
+    p_comp.add_argument("--rules", nargs="?", const="all", default=None, help="Compile invariants into scoped rules (all or comma-separated: cursor,claude,copilot,kiro)")
     p_comp.set_defaults(func=cmd_compile)
 
     p_hk = sub.add_parser("hook", help="Fail-closed stdlib Python hook dispatcher (no Bash/jq required)")
@@ -718,6 +750,8 @@ def main() -> int:
     p_in.add_argument("id", help="Semantic invariant ID (e.g., auth.rotate-token)")
     p_in.add_argument("--applies", action="append", required=True, help="POSIX glob pattern (repeatable)")
     p_in.add_argument("--verify", action="append", help="Executable verify target (repeatable)")
+    p_in.add_argument("--verify-dep", action="append", help="Repo-relative verifier helper/fixture path or glob (repeatable)")
+    p_in.add_argument("--verify-cwd", default=None, help="Optional repo-relative working directory for bound verifiers")
     p_in.add_argument("--summary", default="", help="One-line contract statement")
     p_in.add_argument("--status", choices=["draft", "active"], default="draft")
     p_in.set_defaults(func=cmd_intent)

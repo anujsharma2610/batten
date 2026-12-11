@@ -2,6 +2,24 @@
 
 All notable changes to Batten are documented in this file.
 
+## [1.4.0] - 2026-12-11
+
+Structured typed findings & per-verifier telemetry, `verify_deps` & verifier anti-tamper detection, native path-scoped rule compilation for Cursor/Claude/Copilot/Kiro, a recursive quote-aware `shell-guard` parser, and a full human + AI-agent documentation overhaul.
+
+### Added
+- **Typed findings & per-verifier execution records (`src/batten/findings.py`):** `batten check --json` now emits structured `findings` (`code`, `severity`, `category`, `message`, optional `path`/`line`/`invariant_id`), `warnings` / `warning_count`, `verifier_results` (`invariant_id`, `target`, `status`, `exit_code`, `duration_ms`, `excerpt`, `cwd`), and `verifier_modifications`.
+- **Verifier dependency tracking & anti-tamper (`verify_deps`, `verifier-modified`):** Invariants support an optional `verify_deps` frontmatter list (and `batten intent new --verify-dep --verify-cwd`). Editing an invariant contract, its `verify` target, or any `verify_deps` path in a diff automatically triggers the verifier and emits a `verifier-modified` warning (or a blocking error when `fail_on_verifier_modified: true` is set in `.batten/config.json`).
+- **Native path-scoped rule compilation (`batten compile --rules` / `src/batten/rules.py`):** Compiles active `batten/invariants/*.md` into native path-scoped rules for Cursor (`.cursor/rules/batten-*.mdc` with comma-separated `globs`), Claude Code (`.claude/rules/batten-*.md`), GitHub Copilot (`.github/instructions/batten-*.instructions.md`), and Kiro (`.kiro/steering/batten-*.md`) with strict ownership markers, stale-file pruning, and drift checks in `batten check` and `batten doctor`.
+- **Expanded `.batten/config.json` schema:** Added strict validation and runtime support (including explicit `batten doctor` config checks) for `rule_targets`, `tests_not_weakened_ignore`, `risk_tier_overrides` (`critical`, `high`, `low`), and `fail_on_verifier_modified`.
+- **Human & AI-agent documentation overhaul:** Added root `llms.txt` agent quick reference plus `docs/guides/invariants-and-rules.md`, `docs/guides/hooks-and-security.md`, and `docs/guides/agent-integration.md`, and refreshed `README.md`, `docs/getting-started.md`, `docs/guides/ci-and-rollout.md`, `docs/guides/multi-agent-workflow.md`, `docs/reference/cli.md`, and `docs/explanation/architecture.md`.
+
+### Changed
+- **Recursive quote-aware `shell-guard` parser (`src/batten/hooks.py`):** Replaced regex backstops with a quote-aware command splitter, substitution extractor, and recursive AST checker that catches `bash -c` / `sh -c` / `eval` with split flags or `.` targets, `env -u`, `xargs -n`/`-I`, `timeout`, `find ... -delete`, `bash <(curl ...)`, `git checkout -- .`, `git restore .`, `git branch -D` / `-d -f`, and `git push --mirror`, while allowing safe macOS temp subpaths (`/var/folders/<subpath>`, `$TMPDIR/<subpath>`) and fixing over-blocks on `git commit -m 'undo reset --hard'` and `git -C push-repo checkout -f main`.
+- **Expanded `batten audit` coverage:** Now scans `.cursor/rules/*.mdc` and `.claude/rules/*.md` and upgrades `BATTEN-SEC-001` to detect `wget ... | sh`, `curl ... | sudo bash`, and `bash <(curl/wget ...)`.
+- **Default vendored bundle exclusion in `tests-not-weakened`:** Automatically ignores `bin/batten` and `dist/batten` (plus any globs in `tests_not_weakened_ignore`) so upgrading a vendored Batten bundle never self-flags suppression patterns inside its own source.
+- **Tightened `classify_risk_tier()` (`src/batten/evidence.py`):** Restricted adjacent-token joining to within a single delimiter-free word (fixing `docs/i-am-here.md` → `low` while preserving `KeyStore.java` → `critical`), elevated `batten/invariants/` and `.batten/config.json` to `high` risk, and applied configured `risk_tier_overrides` (`critical`, `high`, and `low`).
+- **Fixed invariant YAML scalar unquoting (`src/batten/intent.py`):** `_parse_intent_frontmatter()` now strips only matched outer quotes so unquoted `cmd:` verifiers ending in `"` are preserved intact.
+
 ## [1.3.0] - 2026-12-12
 
 Hardened CI diff verification, exposed `BATTEN_CHANGESET_FILE` to bound verifiers, accelerated invariant discovery on large repos, added `.batten/config.json` budget overrides, `batten skills report`, and standardized `--json` output.
