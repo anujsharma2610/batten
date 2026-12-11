@@ -3181,12 +3181,24 @@ class TestBattenV6(unittest.TestCase):
             "echo 'gitdir: /tmp/evil' > .git",
             "git init --template=/tmp/t",
             "git clone --template /tmp/t https://example.com/r.git",
+            "git config --global init.templateDir /tmp/t",
+            "git -c init.templateDir=/tmp/t init",
+            "git init --separate-git-dir=/tmp/evilgd",
+            "git clone --separate-git-dir /tmp/evilgd https://example.com/r.git",
+            "git config --global pager.log 'id'",
+            "git config --global interactive.diffFilter /tmp/f",
+            "git config --global core.alternateRefsCommand /tmp/c",
+            "git config --global gpg.ssh.defaultKeyCommand /tmp/k",
+            "git config --global submodule.foo.update '!id'",
+            "XDG_CONFIG_HOME=/tmp/x git status",
+            "echo '[core]' >> $XDG_CONFIG_HOME/git/config",
         ):
             self.assertIsNotNone(hooks._check_shell_command(cmd), f"B1 should block: {cmd}")
         for ok_cmd in (
             "GIT_PAGER='less -R' git log",
             "git -c core.pager='less -FRX' log",
             "git config get core.hooksPath",
+            "git config --global pager.log false",
             "cp .git/config /tmp/backup",
             "cp ~/.gitconfig /tmp/backup",
             "unset GIT_SSH_COMMAND",
@@ -3197,9 +3209,11 @@ class TestBattenV6(unittest.TestCase):
             "sed -n '1,5p' .git/config",
             "echo hi > .gitignore",
             "git commit -m 'mention GIT_SSH_COMMAND in docs'",
+            "git commit -m 'GIT_DIR=foo is bad'",
             "git commit --only README.md -m 'docs: GIT_DIR handling'",
             "git log --grep=GIT_DIR",
             "cat docs/GIT_DIR.md",
+            "rg 'GIT_DIR=' src",
             "npx jest -t 'GIT_DIR env'",
         ):
             self.assertIsNone(hooks._check_shell_command(ok_cmd), f"B1 should allow: {ok_cmd}")

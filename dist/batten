@@ -3316,9 +3316,9 @@ def _unwrap_cmd_prefix_full(tokens: list[str]) -> tuple[list[str], list[str], di
             if base == "timeout" and i < len(tokens) and re.match(r"^[0-9]+(?:\.[0-9]+)?[smhd]?$", tokens[i]):
                 i += 1
             continue
-        if "=" in tok and not tok.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+        if "=" in tok and not tok.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*\+?=", tok):
             k, _, v = tok.partition("=")
-            env_vars[k] = v
+            env_vars[k.rstrip("+")] = v
             i += 1
             continue
         break
@@ -3501,9 +3501,13 @@ _GIT_ALWAYS_EXEC_KEYS = {
     "core.fsmonitor",
     "core.hookspath",
     "core.gitproxy",
+    "core.alternaterefscommand",
     "diff.external",
     "core.askpass",
     "gpg.program",
+    "gpg.ssh.defaultkeycommand",
+    "init.templatedir",
+    "interactive.difffilter",
     "uploadpack.packobjectshook",
 }
 _GIT_PAGER_EDITOR_KEYS = {"core.editor", "core.pager", "sequence.editor"}
@@ -3519,6 +3523,7 @@ _GIT_ALWAYS_EXEC_ENVS = {
     "GIT_EXEC_PATH",
     "GIT_TEMPLATE_DIR",
     "GIT_DIR",
+    "XDG_CONFIG_HOME",
 }
 _GIT_PAGER_EDITOR_ENVS = {"GIT_EDITOR", "GIT_PAGER", "EDITOR", "PAGER"}
 _GIT_CONFIG_READONLY_FLAGS = {
@@ -3539,7 +3544,7 @@ _PKG_RUNNER_VALUE_FLAGS = {"--cwd", "-C", "--prefix", "--filter", "-F", "--dir",
 _GIT_EXEC_ENV_NAME_RE = re.compile(
     r"\b(?:GIT_SSH_COMMAND|GIT_SSH|GIT_EXTERNAL_DIFF|GIT_ASKPASS|GIT_SEQUENCE_EDITOR|"
     r"GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|"
-    r"GIT_CONFIG_KEY_[0-9]+|GIT_CONFIG_VALUE_[0-9]+|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_DIR)\b"
+    r"GIT_CONFIG_KEY_[0-9]+|GIT_CONFIG_VALUE_[0-9]+|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_DIR|XDG_CONFIG_HOME)\b"
 )
 _GIT_ENV_READONLY_CMDS = {"unset", "printenv", "echo", "grep", "egrep", "fgrep", "rg", "ag"}
 _GIT_INTERNAL_READONLY_CMDS = {
@@ -3548,7 +3553,7 @@ _GIT_INTERNAL_READONLY_CMDS = {
     "echo", "printf", "git",
 }
 _GIT_INTERNAL_SUBSTR_RE = re.compile(
-    r"(?:\.git/(?:config|hooks|info)|(?:/|~|\$HOME|\$\{HOME\}|['\"])\.gitconfig|(?:/|~|\$HOME|\$\{HOME\}|['\"])\.config/git)(?:$|/|[^A-Za-z0-9_.-])",
+    r"(?:\.git/(?:config|hooks|info)|(?:/|~|\$HOME|\$\{HOME\}|['\"])\.gitconfig|(?:/|~|\$HOME|\$\{HOME\}|['\"])\.config/git|(?:\$XDG_CONFIG_HOME|\$\{XDG_CONFIG_HOME\})/git)(?:$|/|[^A-Za-z0-9_.-])",
     re.IGNORECASE,
 )
 
@@ -3575,10 +3580,17 @@ def _is_git_internal_write_target(raw_path: str) -> bool:
         return True
     if low in {".gitconfig", "~/.gitconfig", "$home/.gitconfig", "${home}/.gitconfig"} or low.endswith("/.gitconfig"):
         return True
-    if low in {"~/.config/git", "$home/.config/git", "${home}/.config/git"}:
+    if low in {"~/.config/git", "$home/.config/git", "${home}/.config/git", "$xdg_config_home/git", "${xdg_config_home}/git"}:
         return True
     if (
-        low.startswith(("~/.config/git/", "$home/.config/git/", "${home}/.config/git/", ".config/git/"))
+        low.startswith((
+            "~/.config/git/",
+            "$home/.config/git/",
+            "${home}/.config/git/",
+            ".config/git/",
+            "$xdg_config_home/git/",
+            "${xdg_config_home}/git/",
+        ))
         or "/.config/git/" in low
         or low.endswith("/.config/git")
     ):
@@ -3708,9 +3720,9 @@ def _is_always_exec_git_key(k: str) -> bool:
 
 def _is_dangerous_git_config_key(key: str) -> bool:
     k = key.strip().lower()
-    if _is_always_exec_git_key(k) or k in _GIT_PAGER_EDITOR_KEYS or k == "credential.helper":
+    if _is_always_exec_git_key(k) or k in _GIT_PAGER_EDITOR_KEYS or k.startswith("pager.") or k == "credential.helper":
         return True
-    if k.startswith("alias."):
+    if k.startswith("alias.") or (k.startswith("submodule.") and k.endswith(".update")):
         return True
     return False
 
@@ -3722,12 +3734,16 @@ def _check_git_config_kv(key: str, val: str, source: str) -> str | None:
         if v:
             return f"Blocked dangerous git config via {source} ('{key}')"
         return None
-    if k in _GIT_PAGER_EDITOR_KEYS:
+    if k in _GIT_PAGER_EDITOR_KEYS or k.startswith("pager."):
+        if k.startswith("pager.") and v.lower() in {"true", "false"}:
+            return None
         if not _is_benign_pager_or_editor(v):
             return f"Blocked dangerous git {source} '{key}' command '{v}' (allowlisted: cat, true, less, :)"
         return None
     if k.startswith("alias.") and v.startswith("!"):
         return f"Blocked shell-executing git alias via {source} ('{key}')"
+    if k.startswith("submodule.") and k.endswith(".update") and v.startswith("!"):
+        return f"Blocked shell-executing git submodule update via {source} ('{key}')"
     if k == "credential.helper":
         if not v or re.fullmatch(r"[A-Za-z0-9_-]+", v):
             return None
@@ -4208,10 +4224,11 @@ def _check_tokens_dangerous(
                 return reason
         return None
 
-    for tok in tokens:
-        m_assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=", tok)
-        if m_assign and _GIT_EXEC_ENV_NAME_RE.fullmatch(m_assign.group(1)):
-            return f"Blocked command-executing git environment variable '{m_assign.group(1)}'"
+    if head not in _TEXT_DATA_CMDS and head != "git":
+        for tok in tokens:
+            m_assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=", tok)
+            if m_assign and _GIT_EXEC_ENV_NAME_RE.fullmatch(m_assign.group(1)):
+                return f"Blocked command-executing git environment variable '{m_assign.group(1)}'"
 
     if head in {"export", "declare", "typeset", "local", "readonly"}:
         exported: dict[str, str] = {}
@@ -4335,6 +4352,8 @@ def _check_tokens_dangerous(
                     break
                 if a == "--template" or a.startswith("--template="):
                     return f"Blocked 'git {subcmd} --template' (can install executable hooks)"
+                if a == "--separate-git-dir" or a.startswith("--separate-git-dir="):
+                    return f"Blocked 'git {subcmd} --separate-git-dir' (rewrites .git pointer to external metadata dir)"
         if subcmd == "config":
             cfg_sub = subargs[0].lower() if subargs and not subargs[0].startswith("-") else ""
             if cfg_sub not in _GIT_CONFIG_READONLY_SUBCMDS and not any(a in _GIT_CONFIG_READONLY_FLAGS for a in subargs):
