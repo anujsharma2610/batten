@@ -2,6 +2,17 @@
 
 All notable changes to Batten are documented in this file.
 
+## [Unreleased] - v1.6.0
+
+Hardens the merge gate: CI is the enforcement boundary, local hooks are guidance, and the OS sandbox is the security boundary.
+
+### Added
+- **Local-action and verifier-path protection:** `check --diff` flags edits under any local action referenced as `uses: ./<dir>` from workflows or other local actions (kind `local_action`, ack ignored like workflow edits), and a new base-pinned `.batten/config.json` `verifier_paths` glob list (kind `verifier_path`, ack honored) for CI helper scripts.
+- **Test-change report:** `check --diff` returns `test_changes` (each changed test file with status and assertion counts before/after), printed as `ℹ` lines, `::notice` annotations, and a `$GITHUB_STEP_SUMMARY` reviewer table (verifiers modified grouped by path, test files changed, errors), so semantic test edits surface even when no `tests-not-weakened` rule fires.
+- **Audit baseline:** `batten audit --write-baseline` / `--no-baseline` and `.batten/audit-baseline.json` (line-independent fingerprints with per-fingerprint counts) so CI fails only on new findings. Malformed or symlinked baselines fail closed (`BATTEN-BASELINE-001`); baseline edits are `verifier-modified`.
+- **`doctor` gate-setup advisories:** `ci_gate` warns when no workflow runs `batten check --diff`, the Batten action is not pinned to a full commit SHA, or `fail_on_verifier_modified` is off; `sandbox` warns when `builtin:shell-guard` is configured without a repo-level harness sandbox.
+- **Red-team regression corpus:** `tests/fixtures/shell_guard_redteam_corpus.json` (123 cases from the v1.5.0 adversarial passes) drives a table-driven shell-guard test.
+
 ## [1.5.0] - 2026-12-11
 
 Hardened `shell-guard` with `git -c`/`GIT_*` command-execution checks and repo-configurable presets/deny rules, added diff-time + local role write-authority enforcement (`roles` + `builtin:role-guard`), expanded TS/Jest/Python test-weakening checks, added push-mode `diff_base` defaults and human-only `--ack-verifier-modified` in CI, unified the finding schema with `remediation`, restored Python 3.9 compatibility for macOS system Python, and deprecated `lease`, `handoff`, and `eval-gate`.

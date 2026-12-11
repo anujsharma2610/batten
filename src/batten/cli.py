@@ -10,7 +10,14 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .audit import audit_repo_detailed, format_audit_sarif
+from .audit import (
+    AUDIT_BASELINE_REL,
+    apply_audit_baseline,
+    audit_repo_detailed,
+    build_audit_baseline,
+    format_audit_sarif,
+    load_audit_baseline,
+)
 from .bundle import build_single_file_bundle
 from .config import SUPPORTED_RULE_TARGETS
 from .context import compile_agents_md
@@ -381,6 +388,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     warnings: list[str] = result.get("warnings", [])
     notes: list[str] = result["notes"]
     findings: list[dict[str, object]] = result.get("findings", [])
+    test_changes: list[dict[str, object]] = result.get("test_changes", [])
 
     if as_json:
         payload = {
@@ -396,6 +404,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             "verifiers_run": result.get("verifiers_run", 0),
             "verifier_results": result.get("verifier_results", []),
             "verifier_modifications": result.get("verifier_modifications", []),
+            "test_changes": result.get("test_changes", []),
             "verifiers_skipped_reason": result.get("verifiers_skipped_reason"),
         }
         print(json.dumps(payload, indent=2))
@@ -415,10 +424,16 @@ def cmd_check(args: argparse.Namespace) -> int:
             prop_str = (" " + ",".join(props)) if props else ""
             msg = _escape_github_data(str(f.get("message", "")))
             print(f"::{gh_level}{prop_str}::{msg}")
+        for tc in test_changes:
+            msg = _escape_github_data(f"test file {_describe_test_change(tc)} — review for semantic weakening")
+            print(f"::notice file={_escape_github_property(str(tc['path']))}::{msg}")
+        _write_github_step_summary(result)
         return 1 if errors else 0
 
     for n in notes:
         print(f"ℹ {n}")
+    for tc in test_changes:
+        print(f"ℹ test file {_describe_test_change(tc)} — review for semantic weakening")
     for w in warnings:
         print(f"⚠ {w}", file=sys.stderr)
     if errors:
@@ -427,6 +442,54 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 1
     print("✓ batten check passed")
     return 0
+
+
+def _describe_test_change(tc: dict[str, object]) -> str:
+    return f"{tc.get('status')}: {tc.get('path')} (assertions {tc.get('assertions_before')} -> {tc.get('assertions_after')})"
+
+
+def _write_github_step_summary(result: dict[str, object]) -> None:
+    """Append a one-screen reviewer summary to $GITHUB_STEP_SUMMARY when running in GitHub Actions."""
+    target = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if not target:
+        return
+    errors = list(result.get("errors", []) or [])
+    warnings = list(result.get("warnings", []) or [])
+    mods = list(result.get("verifier_modifications", []) or [])
+    tcs = list(result.get("test_changes", []) or [])
+    lines = [
+        "## Batten check",
+        "",
+        f"**{'❌ failed' if errors else '✅ passed'}** — {len(errors)} error(s), {len(warnings)} warning(s), "
+        f"{result.get('verifiers_run', 0)} verifier(s) run",
+        "",
+    ]
+    if mods:
+        grouped: dict[tuple[str, str], list[str]] = {}
+        for m in mods:
+            ids = grouped.setdefault((str(m.get("path")), str(m.get("kind"))), [])
+            if m.get("invariant_id"):
+                ids.append(str(m.get("invariant_id")))
+        lines += ["### Verifiers modified", "", "| Path | Kind | Invariants |", "|---|---|---|"]
+        lines += [
+            f"| `{path}` | {kind} | {', '.join(f'`{i}`' for i in ids) or '—'} |"
+            for (path, kind), ids in grouped.items()
+        ]
+        lines.append("")
+    if tcs:
+        lines += ["### Test files changed", "", "| Path | Change | Assertions before → after |", "|---|---|---|"]
+        lines += [
+            f"| `{t.get('path')}` | {t.get('status')} | {t.get('assertions_before')} → {t.get('assertions_after')} |"
+            for t in tcs
+        ]
+        lines.append("")
+    if errors:
+        lines += ["### Errors", ""] + [f"- {e}" for e in errors] + [""]
+    try:
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -439,6 +502,27 @@ def cmd_audit(args: argparse.Namespace) -> int:
     out_fmt = raw_fmt or "text"
     root = Path(args.root).resolve()
     detailed = audit_repo_detailed(root)
+    if getattr(args, "write_baseline", False):
+        if getattr(args, "no_baseline", False):
+            print("✗ --write-baseline cannot be combined with --no-baseline", file=sys.stderr)
+            return 2
+        target = root / AUDIT_BASELINE_REL
+        if target.is_symlink() or (target.parent.exists() and target.parent.is_symlink()):
+            print(f"✗ refusing to write symlinked {AUDIT_BASELINE_REL}", file=sys.stderr)
+            return 1
+        baseline = build_audit_baseline(detailed)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(baseline, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"✓ wrote {AUDIT_BASELINE_REL} ({len(detailed)} finding(s), {len(baseline['findings'])} fingerprint(s)); "
+            "review and commit it — changes to it are flagged as verifier-modified by `batten check --diff`"
+        )
+        return 0
+    suppressed = stale = 0
+    if not getattr(args, "no_baseline", False):
+        baseline_counts, baseline_errs = load_audit_baseline(root)
+        detailed, suppressed, stale = apply_audit_baseline(detailed, baseline_counts)
+        detailed = baseline_errs + detailed
     errors = [f for f in detailed if f.get("severity", "error") == "error"]
     warnings = [f for f in detailed if f.get("severity") == "warning"]
     if as_json:
@@ -446,6 +530,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
             "ok": len(errors) == 0,
             "error_count": len(errors),
             "warning_count": len(warnings),
+            "baselined_count": suppressed,
+            "stale_baseline_entries": stale,
             "findings": detailed,
             "errors": errors,
             "warnings": warnings,
@@ -464,7 +550,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
             ef = _escape_github_property(str(f.get("path") or f.get("file", "")))
             emsg = _escape_github_data(f"{f.get('code') or f.get('rule_id', 'BATTEN')}: {f['message']}")
             print(f"::error file={ef},line={f.get('line', 1)}::{emsg}")
+        if suppressed:
+            print(f"::notice file={AUDIT_BASELINE_REL}::{suppressed} audit finding(s) accepted by baseline")
         return 1 if errors else 0
+    if suppressed or stale:
+        print(
+            f"ℹ {suppressed} finding(s) accepted by {AUDIT_BASELINE_REL}"
+            + (f"; {stale} baseline entr{'y' if stale == 1 else 'ies'} no longer match (re-run --write-baseline to prune)" if stale else "")
+        )
     for w in warnings:
         print(f"⚠ {w['message']}", file=sys.stderr)
     if errors:
@@ -797,6 +890,12 @@ def main() -> int:
     p_aud.add_argument("--sarif", action="store_true", help="Emit SARIF 2.1.0 JSON for GitHub Code Scanning")
     p_aud.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_aud.add_argument("--output-format", choices=["text", "github"], default=None, help="Output format (text or GitHub Actions annotations)")
+    p_aud.add_argument(
+        "--write-baseline",
+        action="store_true",
+        help=f"Accept all current findings into {AUDIT_BASELINE_REL} so later runs fail only on new findings",
+    )
+    p_aud.add_argument("--no-baseline", action="store_true", help=f"Ignore {AUDIT_BASELINE_REL} and report every finding")
     p_aud.set_defaults(func=cmd_audit)
 
     p_sk = sub.add_parser("skills", help="Inspect discovered skills, budgets, git tracking, and lock status")
