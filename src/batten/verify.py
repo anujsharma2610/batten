@@ -75,14 +75,21 @@ def run_check_suite(
             errors.append(diff_err)
         else:
             preloaded_changeset = changeset
+            base_ignore = _load_base_tests_not_weakened_ignore(root, changeset["merge_base_sha"])
+            skipped_by_ignore: list[str] = []
             errors.extend(
                 check_tests_not_weakened(
                     root,
                     changeset["merge_base_sha"],
                     changeset["head_sha"],
-                    ignore_globs=cfg.get("tests_not_weakened_ignore", []),
+                    ignore_globs=base_ignore,
+                    ignored_files_out=skipped_by_ignore,
                 )
             )
+            for skipped_path in skipped_by_ignore:
+                warnings.append(
+                    f"{skipped_path}: tests-not-weakened skipped via base tests_not_weakened_ignore"
+                )
 
     verifiers_run = 0
     verifiers_skipped_reason: str | None = None
@@ -137,6 +144,7 @@ def run_check_suite(
 
 
 _NON_CODE_DOC_EXTS = {".md", ".mdx", ".txt", ".rst", ".json", ".yml", ".yaml", ".toml", ".ini", ".cfg"}
+_JS_TS_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
 _TEST_DIR_NAMES = {"test", "tests", "__tests__", "spec", "specs", "e2e", "testing", "test_utils"}
 _TEST_FILENAME_RE = re.compile(
     r"(?:^tests?\.py$|^conftest\.py$|^test_[^/]+\.py$|_test\.(?:py|go|rs)$|[.-](?:e2e-)?(?:test|spec)\.[a-z0-9]+$|\.cy\.[a-z0-9]+$|(?:Test|Tests|Spec)\.(?:java|kt|scala|cs|swift)$)",
@@ -167,11 +175,52 @@ _DEFAULT_TESTS_NOT_WEAKENED_IGNORE = (
 )
 
 
+def _load_base_tests_not_weakened_ignore(root: Path, base_ref: str) -> list[str]:
+    """Read tests_not_weakened_ignore from base_ref so a PR cannot self-disable test-weakening checks."""
+    if not base_ref:
+        return []
+    rel_prefix = ""
+    try:
+        p_prefix = subprocess.run(
+            ["git", "rev-parse", "--show-prefix"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        if p_prefix.returncode == 0:
+            rel_prefix = p_prefix.stdout.strip()
+    except OSError:
+        return []
+    cfg_git_path = f"{rel_prefix}.batten/config.json"
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"{base_ref}:{cfg_git_path}"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return []
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return []
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("tests_not_weakened_ignore")
+    if not isinstance(raw, list):
+        return []
+    return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+
+
 def check_tests_not_weakened(
     root: Path,
     base_ref: str,
     head_ref: str | None = None,
     ignore_globs: list[str] | None = None,
+    ignored_files_out: list[str] | None = None,
 ) -> list[str]:
     """Scan git diff against base_ref (or base_ref..head_ref) for test-weakening anti-patterns (JS/TS/Python)."""
     diff_cmd = (
@@ -188,16 +237,19 @@ def check_tests_not_weakened(
     if proc.returncode != 0:
         return [f"git diff {base_ref} failed: {proc.stderr.strip()}"]
 
-    all_ignore = list(_DEFAULT_TESTS_NOT_WEAKENED_IGNORE) + list(ignore_globs or [])
+    custom_ignore = list(ignore_globs or [])
     errors: list[str] = []
+    skipped_custom: set[str] = set()
     current_file = ""
     added_asserts = 0
     removed_asserts = 0
-    weak_patterns = [
+    js_ts_patterns = [
         (re.compile(r"\.(skip|only)\s*\("), "test .skip/.only added"),
         (re.compile(r"\bx(it|describe|test)\s*\("), "disabled xit/xdescribe/xtest added"),
-        (re.compile(r"@pytest\.mark\.(skip|xfail)"), "pytest skip/xfail added"),
         (re.compile(r"(@ts-ignore|@ts-nocheck|eslint-disable)"), "typecheck/lint suppression added"),
+    ]
+    py_patterns = [
+        (re.compile(r"^\s*@pytest\.mark\.(skip|xfail)\b"), "pytest skip/xfail added"),
     ]
     assert_re = re.compile(
         r"(?:\b(expect|assertEqual|assertTrue|assertFalse|assertRaises|assertIn|assertNotIn)\s*\(|\bassert\s+\S)"
@@ -212,20 +264,35 @@ def check_tests_not_weakened(
             continue
         if line.startswith("+++ /dev/null") or line.startswith("--- /dev/null"):
             continue
-        if current_file and any(_glob_matches(current_file, pat) for pat in all_ignore):
-            continue
+        if current_file:
+            if any(_glob_matches(current_file, pat) for pat in _DEFAULT_TESTS_NOT_WEAKENED_IGNORE):
+                continue
+            if any(_glob_matches(current_file, pat) for pat in custom_ignore):
+                skipped_custom.add(current_file)
+                continue
+        suffix = Path(current_file).suffix.lower() if current_file else ""
+        is_doc_file = suffix in _NON_CODE_DOC_EXTS
         is_test_file = _is_test_file(current_file)
         if line.startswith("+") and not line.startswith("+++"):
             content = line[1:]
-            for pat, msg in weak_patterns:
-                if pat.search(content):
-                    errors.append(f"{current_file}: {msg} -> {content.strip()}")
+            if not is_doc_file:
+                if suffix in _JS_TS_EXTS:
+                    for pat, msg in js_ts_patterns:
+                        if pat.search(content):
+                            errors.append(f"{current_file}: {msg} -> {content.strip()}")
+                elif suffix == ".py":
+                    for pat, msg in py_patterns:
+                        if pat.search(content):
+                            errors.append(f"{current_file}: {msg} -> {content.strip()}")
             if is_test_file and assert_re.search(content):
                 added_asserts += 1
         elif line.startswith("-") and not line.startswith("---"):
             content = line[1:]
             if is_test_file and assert_re.search(content):
                 removed_asserts += 1
+
+    if ignored_files_out is not None and skipped_custom:
+        ignored_files_out.extend(sorted(skipped_custom))
 
     if removed_asserts > added_asserts:
         errors.append(

@@ -954,6 +954,8 @@ def detect_verifier_modifications(
             mods.append({"invariant_id": inv_id, "path": path, "kind": kind})
 
     for rel in sorted(set(changed)):
+        if rel == ".batten/config.json":
+            _add("", rel, "batten_config")
         matched_contract = False
         for inv in invariants.values():
             if rel == _strip_dot_slash(inv["file"]):

@@ -5,8 +5,9 @@ import re
 from typing import Any
 
 _FILE_LINE_MSG_RE = re.compile(r"^([^/\s:][^:]*?):(\d+):\s*(.+)$")
-_FILE_MSG_RE = re.compile(r"^([^/\s:][^:/]*(?:/[^\s:]+)+):\s*(.+)$")
+_FILE_MSG_RE = re.compile(r"^([^/\s:][^:/]*(?:/[^\s:]+)+|[^/\s:]+\.[A-Za-z0-9]{1,8}):\s*(.+)$")
 _INV_MSG_RE = re.compile(r"^invariant\s+([a-z0-9-]+(?:\.[a-z0-9-]+)+):\s*(.+)$")
+_VERIFIER_MOD_INV_RE = re.compile(r"for invariant '([a-z0-9-]+(?:\.[a-z0-9-]+)+)'")
 
 
 def make_finding(
@@ -96,13 +97,23 @@ def classify_message_finding(
     if code == default_code:
         if "verifier-modified" in low:
             code = "invariant.verifier_modified"
+            if not invariant_id:
+                m_vm = _VERIFIER_MOD_INV_RE.search(first_line)
+                if m_vm:
+                    invariant_id = m_vm.group(1)
         elif "closed-inventory" in low or "skill-policy.json" in low or "skills-lock.json" in low:
             code = "skills.policy"
         elif "tests-not-weakened" in low or "suppression added" in low or ".skip/.only" in low or "pytest skip" in low:
             code = "verify.tests_not_weakened"
         elif "scoped rule" in low or "compiled rule" in low:
             code = "rules.drift"
-        elif "applies_to" in low or "@batten" in low or "superseded_by" in low or "verify_deps" in low:
+        elif (
+            "applies_to" in low
+            or "@batten" in low
+            or "superseded_by" in low
+            or "verify_deps" in low
+            or "verify_cwd" in low
+        ):
             code = "invariant.contract"
         elif "agents.md" in low or "agents.src.md" in low:
             code = "context.drift"

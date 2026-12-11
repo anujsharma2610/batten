@@ -16,7 +16,7 @@ VALID_PHASES = {"pre_shell", "pre_write", "post_edit", "pre_stop", "git_pre_comm
 VALID_TARGETS = {"claude", "codex", "gemini", "cursor", "copilot", "windsurf", "kiro", "git"}
 
 DANGEROUS_SHELL_RE = re.compile(
-    r"(\b(?:curl|wget)\s+[^|]+\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|\b(?:ba|z|da|k)?sh\s+<\(\s*(?:curl|wget)\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|\n]*--force-reset)\b)",
+    r"(\b(?:(?:ba|z|da|k)?sh|source|\.)\s+<\(\s*(?:curl|wget)\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|\n]*--force-reset)\b)",
     re.IGNORECASE,
 )
 _RM_EXACT_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "~/*", ".", "./", "./*", ".*", "*", "*/", "..", ".git", "./.git"}
@@ -39,11 +39,21 @@ _WRAPPER_VALUE_OPTS: dict[str, set[str]] = {
 }
 _WRAPPER_CMDS = {"sudo", "doas", "command", "env", "nohup", "time", "nice", "exec", "xargs", "timeout"}
 _SHELL_INTERPRETERS = {"sh", "bash", "zsh", "dash", "ksh"}
+_DANGEROUS_HEADS = {"rm", "git", "find", "eval", "su"} | _SHELL_INTERPRETERS
+_TEXT_DATA_CMDS = {
+    "echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk",
+    "cat", "head", "tail", "less", "more", "wc", "cut", "tr", "sort", "uniq", "diff",
+}
 _MAX_SHELL_PARSE_DEPTH = 4
 
 
 def _is_dangerous_rm_target(raw_target: str) -> bool:
-    t = raw_target.strip("\"'")
+    t = raw_target.strip()
+    if (t.startswith("$'") and t.endswith("'")) or (t.startswith('$"') and t.endswith('"')):
+        t = t[2:-1]
+    t = t.strip("\"'")
+    if t.startswith("$") and len(t) > 1 and t[1] in ("/", "~", ".", "*"):
+        t = t[1:]
     if not t:
         return False
     if t in _RM_EXACT_DANGEROUS_TARGETS:
@@ -75,31 +85,47 @@ def _tokenize_segment(seg: str) -> list[str]:
         return seg.split()
 
 
-def _unwrap_cmd_prefix(tokens: list[str]) -> list[str]:
+def _unwrap_cmd_prefix_with_extras(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Unwrap known command prefixes and also collect embedded command strings (e.g., `env -S '...'`)."""
+    extras: list[str] = []
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok in _WRAPPER_CMDS:
-            val_opts = _WRAPPER_VALUE_OPTS.get(tok, set())
+        base = os.path.basename(tok).lower()
+        if base in _WRAPPER_CMDS:
+            val_opts = _WRAPPER_VALUE_OPTS.get(base, set())
             i += 1
             while i < len(tokens) and tokens[i].startswith("-"):
                 opt = tokens[i]
                 i += 1
+                if base == "env":
+                    if opt == "-S" and i < len(tokens):
+                        extras.append(tokens[i])
+                        i += 1
+                        continue
+                    if opt.startswith("-S") and len(opt) > 2:
+                        extras.append(opt[2:])
+                        continue
                 if opt in val_opts and i < len(tokens):
                     i += 1
-            if tok == "timeout" and i < len(tokens) and re.match(r"^[0-9]+(?:\.[0-9]+)?[smhd]?$", tokens[i]):
+            if base == "timeout" and i < len(tokens) and re.match(r"^[0-9]+(?:\.[0-9]+)?[smhd]?$", tokens[i]):
                 i += 1
             continue
         if "=" in tok and not tok.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
             i += 1
             continue
         break
-    return tokens[i:]
+    return tokens[i:], extras
 
 
-def _split_shell_commands(cmd: str) -> list[str]:
-    """Split a shell command string on top-level operators (||, &&, ;, |, &, newline) respecting quotes and grouping."""
-    segments: list[str] = []
+def _unwrap_cmd_prefix(tokens: list[str]) -> list[str]:
+    unwrapped, _ = _unwrap_cmd_prefix_with_extras(tokens)
+    return unwrapped
+
+
+def _split_shell_commands_with_ops(cmd: str) -> list[tuple[str, str]]:
+    """Split a shell command string on top-level operators (||, &&, ;, |, &, newline) preserving the following operator."""
+    segments: list[tuple[str, str]] = []
     buf: list[str] = []
     in_single = False
     in_double = False
@@ -150,27 +176,34 @@ def _split_shell_commands(cmd: str) -> list[str]:
                 if ch in (";", "\n"):
                     seg = "".join(buf).strip()
                     if seg:
-                        segments.append(seg)
+                        segments.append((seg, ch))
                     buf = []
                     i += 1
                     continue
                 if ch in ("|", "&"):
                     seg = "".join(buf).strip()
-                    if seg:
-                        segments.append(seg)
-                    buf = []
                     if i + 1 < n and cmd[i + 1] == ch:
+                        op = ch + ch
                         i += 2
                     else:
+                        op = ch
                         i += 1
+                    if seg:
+                        segments.append((seg, op))
+                    buf = []
                     continue
         buf.append(ch)
         i += 1
 
     tail = "".join(buf).strip()
     if tail:
-        segments.append(tail)
+        segments.append((tail, ""))
     return segments
+
+
+def _split_shell_commands(cmd: str) -> list[str]:
+    """Split a shell command string on top-level operators (||, &&, ;, |, &, newline) respecting quotes and grouping."""
+    return [seg for seg, _ in _split_shell_commands_with_ops(cmd)]
 
 
 def _extract_shell_substitutions(cmd: str) -> list[str]:
@@ -248,17 +281,204 @@ def _extract_shell_substitutions(cmd: str) -> list[str]:
     return subs
 
 
-def _check_shell_ast(cmd: str, depth: int = 0) -> bool:
-    """Recursively detect destructive shell commands across subshells, substitutions, bash -c, and eval."""
-    if depth > _MAX_SHELL_PARSE_DEPTH or not cmd.strip():
+def _check_tokens_dangerous(tokens: list[str], depth: int) -> bool:
+    """Inspect a single unwrapped command token list for destructive actions."""
+    if not tokens:
         return False
-    if DANGEROUS_SHELL_RE.search(cmd):
+    head = os.path.basename(tokens[0]).lower()
+    args = tokens[1:]
+
+    if head in _SHELL_INTERPRETERS:
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "<<<" and i + 1 < len(args):
+                if _check_shell_ast(args[i + 1], depth + 1):
+                    return True
+                i += 2
+                continue
+            if a.startswith("<<<") and len(a) > 3:
+                if _check_shell_ast(a[3:], depth + 1):
+                    return True
+                i += 1
+                continue
+            if a == "--":
+                break
+            if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
+                if i + 1 < len(args) and _check_shell_ast(args[i + 1], depth + 1):
+                    return True
+                break
+            i += 1
+        return False
+
+    if head == "su":
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-c", "--command") and i + 1 < len(args):
+                if _check_shell_ast(args[i + 1], depth + 1):
+                    return True
+                break
+            if a.startswith("--command="):
+                if _check_shell_ast(a[len("--command="):], depth + 1):
+                    return True
+                break
+            i += 1
+        return False
+
+    if head == "eval":
+        eval_str = " ".join(args).strip()
+        if eval_str and _check_shell_ast(eval_str, depth + 1):
+            return True
+        return False
+
+    if head == "git":
+        idx = 0
+        while idx < len(args) and args[idx].startswith("-"):
+            opt = args[idx]
+            idx += 1
+            if opt in _GIT_GLOBAL_VALUE_OPTS and idx < len(args):
+                idx += 1
+        if idx >= len(args):
+            return False
+        subcmd = args[idx].lower()
+        subargs = args[idx + 1 :]
+        if subcmd == "reset":
+            if any(a == "--hard" for a in subargs):
+                return True
+        elif subcmd == "push":
+            for a in subargs:
+                if a in ("--force", "--delete", "--mirror"):
+                    return True
+                if a.startswith("-") and not a.startswith("--") and ("f" in a[1:] or "d" in a[1:]):
+                    return True
+                if a.startswith("+") and len(a) > 1:
+                    return True
+                if a.startswith(":") and len(a) > 1:
+                    return True
+        elif subcmd == "clean":
+            has_f = False
+            has_d = False
+            has_x = False
+            for a in subargs:
+                if a == "--":
+                    break
+                if a == "--force":
+                    has_f = True
+                elif a.startswith("-") and not a.startswith("--"):
+                    flags = a[1:]
+                    if "f" in flags:
+                        has_f = True
+                    if "d" in flags:
+                        has_d = True
+                    if "x" in flags or "X" in flags:
+                        has_x = True
+            if has_f and has_d and has_x:
+                return True
+        elif subcmd == "branch":
+            has_d = False
+            has_f = False
+            for a in subargs:
+                if a == "--":
+                    break
+                if a == "--delete":
+                    has_d = True
+                elif a == "--force":
+                    has_f = True
+                elif a.startswith("-") and not a.startswith("--"):
+                    flags = a[1:]
+                    if "D" in flags:
+                        return True
+                    if "d" in flags:
+                        has_d = True
+                    if "f" in flags:
+                        has_f = True
+            if has_d and has_f:
+                return True
+        elif subcmd == "checkout":
+            positional = [a for a in subargs if a != "--" and not a.startswith("-")]
+            if any(p in (".", "./") for p in positional):
+                return True
+        elif subcmd == "restore":
+            positional = [a for a in subargs if a != "--" and not a.startswith("-")]
+            if any(p in (".", "./") for p in positional):
+                return True
+        return False
+
+    if head == "rm":
+        has_r = False
+        has_f = False
+        targets: list[str] = []
+        parsing_opts = True
+        for tok in args:
+            if parsing_opts and tok == "--":
+                parsing_opts = False
+                continue
+            if parsing_opts and tok.startswith("--"):
+                if tok == "--recursive":
+                    has_r = True
+                elif tok == "--force":
+                    has_f = True
+            elif parsing_opts and tok.startswith("-") and len(tok) > 1:
+                flags = tok[1:]
+                if "r" in flags or "R" in flags:
+                    has_r = True
+                if "f" in flags:
+                    has_f = True
+            else:
+                targets.append(tok)
+        if has_r and has_f and any(_is_dangerous_rm_target(t) for t in targets):
+            return True
+        return False
+
+    if head == "find":
+        if "-delete" in args:
+            roots: list[str] = []
+            for tok in args:
+                if tok.startswith("-") or tok in ("(", ")", "!", ","):
+                    break
+                roots.append(tok)
+            if not roots or any(_is_dangerous_rm_target(r) for r in roots):
+                return True
+        return False
+
+    # Unknown wrapper fallback (e.g., stdbuf, caffeinate, ionice, flock, chroot, watch, script):
+    # inspect from the first later token that is a recognized dangerous command head, without triggering on text tools.
+    if head not in _TEXT_DATA_CMDS:
+        if head in ("watch", "script"):
+            for i, a in enumerate(args):
+                if a == "-c" and i + 1 < len(args):
+                    if _check_shell_ast(args[i + 1], depth + 1):
+                        return True
+                elif not a.startswith("-") and (" " in a or os.path.basename(a).lower() in _DANGEROUS_HEADS):
+                    if _check_shell_ast(a, depth + 1):
+                        return True
+        for idx, tok in enumerate(args):
+            if os.path.basename(tok).lower() in _DANGEROUS_HEADS:
+                sub_tokens, sub_extras = _unwrap_cmd_prefix_with_extras(args[idx:])
+                for ex in sub_extras:
+                    if _check_shell_ast(ex, depth + 1):
+                        return True
+                if _check_tokens_dangerous(sub_tokens, depth):
+                    return True
+                break
+    return False
+
+
+def _check_shell_ast(cmd: str, depth: int = 0) -> bool:
+    """Recursively detect destructive shell commands across subshells, substitutions, pipelines, bash -c, and eval."""
+    if not cmd.strip():
+        return False
+    if depth > _MAX_SHELL_PARSE_DEPTH:
         return True
     for sub in _extract_shell_substitutions(cmd):
         if _check_shell_ast(sub, depth + 1):
             return True
 
-    for raw_seg in _split_shell_commands(cmd):
+    seg_ops = _split_shell_commands_with_ops(cmd)
+    parsed_stages: list[tuple[list[str], str]] = []
+
+    for raw_seg, op in seg_ops:
         seg = raw_seg.strip()
         if not seg:
             continue
@@ -267,6 +487,7 @@ def _check_shell_ast(cmd: str, depth: int = 0) -> bool:
             inner = seg[1:-1].strip().rstrip(";").strip()
             if inner and _check_shell_ast(inner, depth + 1):
                 return True
+            parsed_stages.append(([], op))
             continue
         if seg.startswith(("{", "(")):
             seg = seg[1:].lstrip()
@@ -275,136 +496,37 @@ def _check_shell_ast(cmd: str, depth: int = 0) -> bool:
         if not seg:
             continue
 
-        tokens = _unwrap_cmd_prefix(_tokenize_segment(seg))
+        raw_tokens = _tokenize_segment(seg)
+        tokens, extras = _unwrap_cmd_prefix_with_extras(raw_tokens)
+        for ex in extras:
+            if _check_shell_ast(ex, depth + 1):
+                return True
         if not tokens:
+            parsed_stages.append(([], op))
             continue
+
         head = os.path.basename(tokens[0]).lower()
-        args = tokens[1:]
+        if head not in _TEXT_DATA_CMDS and DANGEROUS_SHELL_RE.search(seg):
+            return True
+        if _check_tokens_dangerous(tokens, depth):
+            return True
+        parsed_stages.append((tokens, op))
 
-        if head in _SHELL_INTERPRETERS:
-            i = 0
-            while i < len(args):
-                a = args[i]
-                if a == "--":
-                    break
-                if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
-                    if i + 1 < len(args) and _check_shell_ast(args[i + 1], depth + 1):
-                        return True
-                    break
-                i += 1
+    # Inspect adjacent pipeline stages (`left | right`) for remote curl/wget or echo/printf piped to a shell
+    for idx in range(len(parsed_stages) - 1):
+        left_tokens, op = parsed_stages[idx]
+        right_tokens, _ = parsed_stages[idx + 1]
+        if op != "|" or not left_tokens or not right_tokens:
             continue
-
-        if head == "eval":
-            eval_str = " ".join(args).strip()
-            if eval_str and _check_shell_ast(eval_str, depth + 1):
+        left_head = os.path.basename(left_tokens[0]).lower()
+        right_head = os.path.basename(right_tokens[0]).lower()
+        if right_head in _SHELL_INTERPRETERS:
+            if left_head in ("curl", "wget"):
                 return True
-            continue
-
-        if head == "git":
-            idx = 0
-            while idx < len(args) and args[idx].startswith("-"):
-                opt = args[idx]
-                idx += 1
-                if opt in _GIT_GLOBAL_VALUE_OPTS and idx < len(args):
-                    idx += 1
-            if idx >= len(args):
-                continue
-            subcmd = args[idx].lower()
-            subargs = args[idx + 1 :]
-            if subcmd == "reset":
-                if any(a == "--hard" for a in subargs):
-                    return True
-            elif subcmd == "push":
-                for a in subargs:
-                    if a in ("--force", "--delete", "--mirror"):
-                        return True
-                    if a.startswith("-") and not a.startswith("--") and ("f" in a[1:] or "d" in a[1:]):
-                        return True
-                    if a.startswith("+") and len(a) > 1:
-                        return True
-                    if a.startswith(":") and len(a) > 1:
-                        return True
-            elif subcmd == "clean":
-                has_f = False
-                has_d = False
-                has_x = False
-                for a in subargs:
-                    if a == "--":
-                        break
-                    if a == "--force":
-                        has_f = True
-                    elif a.startswith("-") and not a.startswith("--"):
-                        flags = a[1:]
-                        if "f" in flags:
-                            has_f = True
-                        if "d" in flags:
-                            has_d = True
-                        if "x" in flags or "X" in flags:
-                            has_x = True
-                if has_f and has_d and has_x:
-                    return True
-            elif subcmd == "branch":
-                has_d = False
-                has_f = False
-                for a in subargs:
-                    if a == "--":
-                        break
-                    if a == "--delete":
-                        has_d = True
-                    elif a == "--force":
-                        has_f = True
-                    elif a.startswith("-") and not a.startswith("--"):
-                        flags = a[1:]
-                        if "D" in flags:
-                            return True
-                        if "d" in flags:
-                            has_d = True
-                        if "f" in flags:
-                            has_f = True
-                if has_d and has_f:
-                    return True
-            elif subcmd == "checkout":
-                positional = [a for a in subargs if a != "--" and not a.startswith("-")]
-                if any(p in (".", "./") for p in positional):
-                    return True
-            elif subcmd == "restore":
-                positional = [a for a in subargs if a != "--" and not a.startswith("-")]
-                if any(p in (".", "./") for p in positional):
-                    return True
-
-        elif head == "rm":
-            has_r = False
-            has_f = False
-            targets: list[str] = []
-            parsing_opts = True
-            for tok in args:
-                if parsing_opts and tok == "--":
-                    parsing_opts = False
-                    continue
-                if parsing_opts and tok.startswith("--"):
-                    if tok == "--recursive":
-                        has_r = True
-                    elif tok == "--force":
-                        has_f = True
-                elif parsing_opts and tok.startswith("-") and len(tok) > 1:
-                    flags = tok[1:]
-                    if "r" in flags or "R" in flags:
-                        has_r = True
-                    if "f" in flags:
-                        has_f = True
-                else:
-                    targets.append(tok)
-            if has_r and has_f and any(_is_dangerous_rm_target(t) for t in targets):
-                return True
-
-        elif head == "find":
-            if "-delete" in args:
-                roots: list[str] = []
-                for tok in args:
-                    if tok.startswith("-") or tok in ("(", ")", "!", ","):
-                        break
-                    roots.append(tok)
-                if not roots or any(_is_dangerous_rm_target(r) for r in roots):
+            if left_head in ("echo", "printf"):
+                payload_args = [a for a in left_tokens[1:] if not a.startswith("-")]
+                payload_str = " ".join(payload_args).strip()
+                if payload_str and _check_shell_ast(payload_str, depth + 1):
                     return True
     return False
 

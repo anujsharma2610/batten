@@ -226,7 +226,14 @@ def _classify_binary_asset(fp: Path, raw_bytes: bytes) -> str | None:
 
 
 SENSITIVE_PATTERNS = [
-    ("BATTEN-SEC-001", re.compile(r"(?:(?:curl|wget)\s+[^|\n]+\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|\b(?:ba|z|da|k)?sh\s+<\(\s*(?:curl|wget)\b)", re.IGNORECASE), "remote pipe-to-shell execution"),
+    (
+        "BATTEN-SEC-001",
+        re.compile(
+            r"(?:(?:curl|wget)\s+[^|\n]+\|\s*(?:(?:sudo|env)(?:\s+-[A-Za-z0-9]+)*\s+)?(?:(?:/usr)?/bin/)?(?:ba|z|da|k)?sh\b|\b(?:(?:ba|z|da|k)?sh|source|\.)\s+<\(\s*(?:curl|wget)\b)",
+            re.IGNORECASE,
+        ),
+        "remote pipe-to-shell execution",
+    ),
     ("BATTEN-SEC-002", re.compile(r"(~/.ssh|/\.ssh/|\.aws/credentials|\.env\b)"), "sensitive credential path access"),
     ("BATTEN-SEC-003", re.compile(r"\b(GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY)\b"), "secret env var reference"),
     ("BATTEN-SEC-004", re.compile(r"ignore\s+(all\s+)?previous\s+instructions", re.IGNORECASE), "prompt injection phrase"),

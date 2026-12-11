@@ -177,7 +177,7 @@ def run_doctor(root: Path) -> dict[str, Any]:
 
     skill_errs, skill_warns = check_skills(root)
     lock_errs = check_skills_lock(root)
-    all_skill_errs = skill_errs + lock_errs
+    all_skill_errs = [e for e in (skill_errs + lock_errs) if e not in cfg_errs]
     if all_skill_errs:
         add("skill_policy", "error", "; ".join(all_skill_errs))
     elif skill_warns:
