@@ -1767,6 +1767,7 @@ def create_invariant(
     summary: str = "",
     status: str = "draft",
     verify_cwd: str | None = None,
+    verify_deps: list[str] | None = None,
 ) -> Path:
     """Scaffold a new batten/invariants/<domain>/<slug>.md file without overwriting existing invariants."""
     if not INTENT_ID_RE.match(inv_id):
@@ -1800,6 +1801,10 @@ def create_invariant(
     lines.append("verify:")
     for v in (verify or []):
         lines.append(f"  - {v}")
+    if verify_deps:
+        lines.append("verify_deps:")
+        for d in verify_deps:
+            lines.append(f"  - {d}")
     lines.extend(
         [
             "---",
@@ -1920,8 +1925,7 @@ def _render_rule_file(target: str, inv: dict[str, Any]) -> str:
         fm = [
             "---",
             f"description: {json.dumps(desc)}",
-            "globs:",
-            *[f"  - {json.dumps(g)}" for g in globs],
+            f"globs: {json.dumps(', '.join(globs))}",
             "alwaysApply: false",
             "---",
             "",
@@ -3020,8 +3024,11 @@ _WRAPPER_VALUE_OPTS: dict[str, set[str]] = {
     "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U"},
     "doas": {"-u"},
     "nice": {"-n"},
+    "env": {"-u", "-C", "-S"},
+    "xargs": {"-I", "-J", "-L", "-n", "-P", "-s", "-E", "-d", "-a"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"},
 }
-_WRAPPER_CMDS = {"sudo", "doas", "command", "env", "nohup", "time", "nice", "exec", "xargs"}
+_WRAPPER_CMDS = {"sudo", "doas", "command", "env", "nohup", "time", "nice", "exec", "xargs", "timeout"}
 _SHELL_INTERPRETERS = {"sh", "bash", "zsh", "dash", "ksh"}
 _MAX_SHELL_PARSE_DEPTH = 4
 
@@ -3071,6 +3078,8 @@ def _unwrap_cmd_prefix(tokens: list[str]) -> list[str]:
                 i += 1
                 if opt in val_opts and i < len(tokens):
                     i += 1
+            if tok == "timeout" and i < len(tokens) and re.match(r"^[0-9]+(?:\.[0-9]+)?[smhd]?$", tokens[i]):
+                i += 1
             continue
         if "=" in tok and not tok.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
             i += 1
@@ -4166,14 +4175,17 @@ def run_check_suite(
     warnings: list[str] = []
     notes: list[str] = []
 
-    cfg, _ = load_batten_config(root)
+    cfg, cfg_errs = load_batten_config(root)
+    errors.extend(cfg_errs)
 
     ctx_errs, ctx_notes = check_context(root)
     errors.extend(ctx_errs)
     notes.extend(ctx_notes)
 
     skill_errs, skill_notes = check_skills(root)
-    errors.extend(skill_errs)
+    for se in skill_errs:
+        if se not in errors:
+            errors.append(se)
     notes.extend(skill_notes)
 
     errors.extend(check_skills_lock(root))
@@ -4721,7 +4733,7 @@ def _classify_binary_asset(fp: Path, raw_bytes: bytes) -> str | None:
 
 
 SENSITIVE_PATTERNS = [
-    ("BATTEN-SEC-001", re.compile(r"curl\s+[^|\n]+\|\s*(ba)?sh", re.IGNORECASE), "remote pipe-to-shell execution"),
+    ("BATTEN-SEC-001", re.compile(r"(?:(?:curl|wget)\s+[^|\n]+\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|\b(?:ba|z|da|k)?sh\s+<\(\s*(?:curl|wget)\b)", re.IGNORECASE), "remote pipe-to-shell execution"),
     ("BATTEN-SEC-002", re.compile(r"(~/.ssh|/\.ssh/|\.aws/credentials|\.env\b)"), "sensitive credential path access"),
     ("BATTEN-SEC-003", re.compile(r"\b(GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY)\b"), "secret env var reference"),
     ("BATTEN-SEC-004", re.compile(r"ignore\s+(all\s+)?previous\s+instructions", re.IGNORECASE), "prompt injection phrase"),
@@ -5046,6 +5058,8 @@ def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
     ]
     for doc_dir, pattern in (
         (root / ".github" / "instructions", "*.instructions.md"),
+        (root / ".cursor" / "rules", "*.mdc"),
+        (root / ".claude" / "rules", "*.md"),
         (root / ".windsurf" / "rules", "*.md"),
         (root / ".kiro" / "steering", "*.md"),
     ):
@@ -5581,12 +5595,14 @@ def classify_risk_tier(changed_files: list[str], root: Path | None = None) -> st
         return "low"
     extra_critical: list[str] = []
     extra_high: list[str] = []
+    extra_low: list[str] = []
     if root is not None:
         cfg, _ = load_batten_config(root)
         overrides = cfg.get("risk_tier_overrides", {})
         if isinstance(overrides, dict):
             extra_critical = list(overrides.get("critical", []))
             extra_high = list(overrides.get("high", []))
+            extra_low = list(overrides.get("low", []))
     critical_pats = tuple(CRITICAL_RISK_PATTERNS) + tuple(extra_critical)
     high_pats = tuple(HIGH_RISK_PATTERNS) + tuple(extra_high)
     for f in changed_files:
@@ -5595,8 +5611,16 @@ def classify_risk_tier(changed_files: list[str], root: Path | None = None) -> st
     for f in changed_files:
         if any(_path_matches_risk_pattern(f, pat) for pat in high_pats):
             return "high"
-    lower_files = [f.replace("\\", "/").lower() for f in changed_files]
-    if all(f.endswith((".md", ".txt", ".json")) or "/tests/" in f or f.startswith("tests/") for f in lower_files):
+
+    def _is_low_file(path: str) -> bool:
+        low_p = path.replace("\\", "/").lower()
+        if low_p.endswith((".md", ".txt", ".json")) or "/tests/" in low_p or low_p.startswith("tests/"):
+            return True
+        if extra_low and any(_path_matches_risk_pattern(path, pat) for pat in extra_low):
+            return True
+        return False
+
+    if all(_is_low_file(f) for f in changed_files):
         return "low"
     return "medium"
 
@@ -6084,7 +6108,12 @@ def run_doctor(root: Path) -> dict[str, Any]:
         count = len(list(inv_dir.rglob("*.md"))) if inv_dir.is_dir() else 0
         add("invariants", "ok", f"{count} invariant contract(s) valid")
 
-    cfg, _ = load_batten_config(root)
+    cfg, cfg_errs = load_batten_config(root)
+    if cfg_errs:
+        add("config", "error", "; ".join(cfg_errs))
+    elif (root / ".batten" / "config.json").exists():
+        add("config", "ok", ".batten/config.json valid")
+
     rule_targets = cfg.get("rule_targets", [])
     if rule_targets:
         rule_errs = check_invariant_rules_drift(root)
@@ -6810,6 +6839,8 @@ def cmd_intent(args: argparse.Namespace) -> int:
                 verify=args.verify or [],
                 summary=args.summary or "",
                 status=args.status,
+                verify_cwd=args.verify_cwd,
+                verify_deps=args.verify_dep or [],
             )
         except (ValueError, FileExistsError) as exc:
             print(f"✗ {exc}", file=sys.stderr)
@@ -7219,6 +7250,8 @@ def main() -> int:
     p_in.add_argument("id", help="Semantic invariant ID (e.g., auth.rotate-token)")
     p_in.add_argument("--applies", action="append", required=True, help="POSIX glob pattern (repeatable)")
     p_in.add_argument("--verify", action="append", help="Executable verify target (repeatable)")
+    p_in.add_argument("--verify-dep", action="append", help="Repo-relative verifier helper/fixture path or glob (repeatable)")
+    p_in.add_argument("--verify-cwd", default=None, help="Optional repo-relative working directory for bound verifiers")
     p_in.add_argument("--summary", default="", help="One-line contract statement")
     p_in.add_argument("--status", choices=["draft", "active"], default="draft")
     p_in.set_defaults(func=cmd_intent)

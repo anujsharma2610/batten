@@ -1193,6 +1193,7 @@ def create_invariant(
     summary: str = "",
     status: str = "draft",
     verify_cwd: str | None = None,
+    verify_deps: list[str] | None = None,
 ) -> Path:
     """Scaffold a new batten/invariants/<domain>/<slug>.md file without overwriting existing invariants."""
     if not INTENT_ID_RE.match(inv_id):
@@ -1226,6 +1227,10 @@ def create_invariant(
     lines.append("verify:")
     for v in (verify or []):
         lines.append(f"  - {v}")
+    if verify_deps:
+        lines.append("verify_deps:")
+        for d in verify_deps:
+            lines.append(f"  - {d}")
     lines.extend(
         [
             "---",

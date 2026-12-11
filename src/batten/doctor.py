@@ -161,7 +161,12 @@ def run_doctor(root: Path) -> dict[str, Any]:
         count = len(list(inv_dir.rglob("*.md"))) if inv_dir.is_dir() else 0
         add("invariants", "ok", f"{count} invariant contract(s) valid")
 
-    cfg, _ = load_batten_config(root)
+    cfg, cfg_errs = load_batten_config(root)
+    if cfg_errs:
+        add("config", "error", "; ".join(cfg_errs))
+    elif (root / ".batten" / "config.json").exists():
+        add("config", "ok", ".batten/config.json valid")
+
     rule_targets = cfg.get("rule_targets", [])
     if rule_targets:
         rule_errs = check_invariant_rules_drift(root)

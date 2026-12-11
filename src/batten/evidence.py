@@ -185,12 +185,14 @@ def classify_risk_tier(changed_files: list[str], root: Path | None = None) -> st
         return "low"
     extra_critical: list[str] = []
     extra_high: list[str] = []
+    extra_low: list[str] = []
     if root is not None:
         cfg, _ = load_batten_config(root)
         overrides = cfg.get("risk_tier_overrides", {})
         if isinstance(overrides, dict):
             extra_critical = list(overrides.get("critical", []))
             extra_high = list(overrides.get("high", []))
+            extra_low = list(overrides.get("low", []))
     critical_pats = tuple(CRITICAL_RISK_PATTERNS) + tuple(extra_critical)
     high_pats = tuple(HIGH_RISK_PATTERNS) + tuple(extra_high)
     for f in changed_files:
@@ -199,8 +201,16 @@ def classify_risk_tier(changed_files: list[str], root: Path | None = None) -> st
     for f in changed_files:
         if any(_path_matches_risk_pattern(f, pat) for pat in high_pats):
             return "high"
-    lower_files = [f.replace("\\", "/").lower() for f in changed_files]
-    if all(f.endswith((".md", ".txt", ".json")) or "/tests/" in f or f.startswith("tests/") for f in lower_files):
+
+    def _is_low_file(path: str) -> bool:
+        low_p = path.replace("\\", "/").lower()
+        if low_p.endswith((".md", ".txt", ".json")) or "/tests/" in low_p or low_p.startswith("tests/"):
+            return True
+        if extra_low and any(_path_matches_risk_pattern(path, pat) for pat in extra_low):
+            return True
+        return False
+
+    if all(_is_low_file(f) for f in changed_files):
         return "low"
     return "medium"
 

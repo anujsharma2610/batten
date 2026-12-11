@@ -226,7 +226,7 @@ def _classify_binary_asset(fp: Path, raw_bytes: bytes) -> str | None:
 
 
 SENSITIVE_PATTERNS = [
-    ("BATTEN-SEC-001", re.compile(r"curl\s+[^|\n]+\|\s*(ba)?sh", re.IGNORECASE), "remote pipe-to-shell execution"),
+    ("BATTEN-SEC-001", re.compile(r"(?:(?:curl|wget)\s+[^|\n]+\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|\b(?:ba|z|da|k)?sh\s+<\(\s*(?:curl|wget)\b)", re.IGNORECASE), "remote pipe-to-shell execution"),
     ("BATTEN-SEC-002", re.compile(r"(~/.ssh|/\.ssh/|\.aws/credentials|\.env\b)"), "sensitive credential path access"),
     ("BATTEN-SEC-003", re.compile(r"\b(GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY)\b"), "secret env var reference"),
     ("BATTEN-SEC-004", re.compile(r"ignore\s+(all\s+)?previous\s+instructions", re.IGNORECASE), "prompt injection phrase"),
@@ -551,6 +551,8 @@ def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
     ]
     for doc_dir, pattern in (
         (root / ".github" / "instructions", "*.instructions.md"),
+        (root / ".cursor" / "rules", "*.mdc"),
+        (root / ".claude" / "rules", "*.md"),
         (root / ".windsurf" / "rules", "*.md"),
         (root / ".kiro" / "steering", "*.md"),
     ):

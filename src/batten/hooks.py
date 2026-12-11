@@ -33,8 +33,11 @@ _WRAPPER_VALUE_OPTS: dict[str, set[str]] = {
     "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U"},
     "doas": {"-u"},
     "nice": {"-n"},
+    "env": {"-u", "-C", "-S"},
+    "xargs": {"-I", "-J", "-L", "-n", "-P", "-s", "-E", "-d", "-a"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"},
 }
-_WRAPPER_CMDS = {"sudo", "doas", "command", "env", "nohup", "time", "nice", "exec", "xargs"}
+_WRAPPER_CMDS = {"sudo", "doas", "command", "env", "nohup", "time", "nice", "exec", "xargs", "timeout"}
 _SHELL_INTERPRETERS = {"sh", "bash", "zsh", "dash", "ksh"}
 _MAX_SHELL_PARSE_DEPTH = 4
 
@@ -84,6 +87,8 @@ def _unwrap_cmd_prefix(tokens: list[str]) -> list[str]:
                 i += 1
                 if opt in val_opts and i < len(tokens):
                     i += 1
+            if tok == "timeout" and i < len(tokens) and re.match(r"^[0-9]+(?:\.[0-9]+)?[smhd]?$", tokens[i]):
+                i += 1
             continue
         if "=" in tok and not tok.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
             i += 1

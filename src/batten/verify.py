@@ -41,14 +41,17 @@ def run_check_suite(
     warnings: list[str] = []
     notes: list[str] = []
 
-    cfg, _ = load_batten_config(root)
+    cfg, cfg_errs = load_batten_config(root)
+    errors.extend(cfg_errs)
 
     ctx_errs, ctx_notes = check_context(root)
     errors.extend(ctx_errs)
     notes.extend(ctx_notes)
 
     skill_errs, skill_notes = check_skills(root)
-    errors.extend(skill_errs)
+    for se in skill_errs:
+        if se not in errors:
+            errors.append(se)
     notes.extend(skill_notes)
 
     errors.extend(check_skills_lock(root))

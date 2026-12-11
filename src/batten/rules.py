@@ -51,8 +51,7 @@ def _render_rule_file(target: str, inv: dict[str, Any]) -> str:
         fm = [
             "---",
             f"description: {json.dumps(desc)}",
-            "globs:",
-            *[f"  - {json.dumps(g)}" for g in globs],
+            f"globs: {json.dumps(', '.join(globs))}",
             "alwaysApply: false",
             "---",
             "",

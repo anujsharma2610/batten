@@ -339,6 +339,8 @@ def cmd_intent(args: argparse.Namespace) -> int:
                 verify=args.verify or [],
                 summary=args.summary or "",
                 status=args.status,
+                verify_cwd=args.verify_cwd,
+                verify_deps=args.verify_dep or [],
             )
         except (ValueError, FileExistsError) as exc:
             print(f"✗ {exc}", file=sys.stderr)
@@ -748,6 +750,8 @@ def main() -> int:
     p_in.add_argument("id", help="Semantic invariant ID (e.g., auth.rotate-token)")
     p_in.add_argument("--applies", action="append", required=True, help="POSIX glob pattern (repeatable)")
     p_in.add_argument("--verify", action="append", help="Executable verify target (repeatable)")
+    p_in.add_argument("--verify-dep", action="append", help="Repo-relative verifier helper/fixture path or glob (repeatable)")
+    p_in.add_argument("--verify-cwd", default=None, help="Optional repo-relative working directory for bound verifiers")
     p_in.add_argument("--summary", default="", help="One-line contract statement")
     p_in.add_argument("--status", choices=["draft", "active"], default="draft")
     p_in.set_defaults(func=cmd_intent)
