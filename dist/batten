@@ -1064,7 +1064,7 @@ def resolve_git_changeset(root: Path, diff_ref: str | None) -> tuple[dict[str, A
                 return {}, f"invalid --diff ref '{cleaned}': no common merge base with HEAD"
             merge_base_sha = p_mb.stdout.strip()
             p_diff = subprocess.run(
-                ["git", "diff", "--name-status", "-z", merge_base_sha, head_sha],
+                ["git", "diff", "--relative", "--name-status", "-z", merge_base_sha, head_sha],
                 cwd=str(root), capture_output=True,
             )
             if p_diff.returncode != 0:
@@ -1109,7 +1109,7 @@ def resolve_git_changeset(root: Path, diff_ref: str | None) -> tuple[dict[str, A
             "all_changed": [],
         }, None
     head_sha = p_head.stdout.strip()
-    p_diff = subprocess.run(["git", "diff", "--name-status", "-z", "HEAD"], cwd=str(root), capture_output=True)
+    p_diff = subprocess.run(["git", "diff", "--relative", "--name-status", "-z", "HEAD"], cwd=str(root), capture_output=True)
     if p_diff.returncode != 0:
         detail = p_diff.stderr.decode("utf-8", errors="replace").strip()
         return {}, f"git diff HEAD failed: {detail or 'non-zero exit'}"
@@ -2477,60 +2477,148 @@ def compile_skill_pack(root: Path, out_dir: Path) -> list[str]:
 # === module: hooks.py ===
 """Part 5: Portable hooks.yaml IR parser, 8-target compiler (Claude, Codex, Gemini, Cursor, Copilot, Windsurf, Kiro, Lefthook), and fail-closed Python hook dispatcher."""
 
+import shlex
 
 
 VALID_PHASES = {"pre_shell", "pre_write", "post_edit", "pre_stop", "git_pre_commit"}
 VALID_TARGETS = {"claude", "codex", "gemini", "cursor", "copilot", "windsurf", "kiro", "git"}
 
 DANGEROUS_SHELL_RE = re.compile(
-    r"(\bgit\s+reset\s+--hard\b|\b(?:curl|wget)\s+[^|]+\|\s*(?:ba)?sh\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+migrate\s+reset\b)",
+    r"(\b(?:curl|wget)\s+[^|]+\|\s*(?:sudo\s+)?(?:ba)?sh\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|\n]*--force-reset)\b)",
     re.IGNORECASE,
 )
-_GIT_PUSH_FORCE_RE = re.compile(
-    r"\bgit\s+push\b[^;&|\n]*(?:(?<!\S)--force(?![-\w])|(?<!\S)-[a-zA-Z]*f[a-zA-Z]*(?!\S)|(?<!\S)\+[^\s;&|]+)",
-    re.IGNORECASE,
-)
-_GIT_CLEAN_FDX_RE = re.compile(
-    r"\bgit\s+clean\b[^;&|\n]*(?:(?<!\S)-[a-zA-Z]*f[a-zA-Z]*d[a-zA-Z]*x|(?<!\S)-[a-zA-Z]*f[a-zA-Z]*x[a-zA-Z]*d|(?<!\S)-[a-zA-Z]*d[a-zA-Z]*f[a-zA-Z]*x|(?<!\S)-[a-zA-Z]*d[a-zA-Z]*x[a-zA-Z]*f|(?<!\S)-[a-zA-Z]*x[a-zA-Z]*f[a-zA-Z]*d|(?<!\S)-[a-zA-Z]*x[a-zA-Z]*d[a-zA-Z]*f)",
-    re.IGNORECASE,
-)
-_RM_CMD_SEGMENT_RE = re.compile(r"\brm\b([^;&|\n]*)", re.IGNORECASE)
-_RM_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "~/*", ".", "./", "*", ".."}
+_CMD_SPLIT_RE = re.compile(r"(?:\|\||&&|[;|\n])")
+_RM_EXACT_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "~/*", ".", "./", "*", "..", ".git", "./.git"}
+_GIT_GLOBAL_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+
+
+def _is_dangerous_rm_target(raw_target: str) -> bool:
+    t = raw_target.strip("\"'")
+    if not t:
+        return False
+    if t in _RM_EXACT_DANGEROUS_TARGETS:
+        return True
+    if t.startswith("~") or t.startswith("$HOME") or t.startswith("${HOME}"):
+        return True
+    parts = [p for p in t.split("/") if p]
+    if ".." in parts:
+        return True
+    if t == ".git" or t.startswith(".git/") or t.endswith("/.git"):
+        return True
+    if t.startswith("/"):
+        # Allow only subpaths strictly inside /tmp/ or /private/tmp/
+        for safe_prefix in ("/tmp/", "/private/tmp/"):
+            if t.startswith(safe_prefix) and len(t) > len(safe_prefix):
+                return False
+        return True
+    return False
+
+
+def _tokenize_segment(seg: str) -> list[str]:
+    try:
+        return shlex.split(seg, posix=True)
+    except ValueError:
+        return seg.split()
+
+
+def _unwrap_cmd_prefix(tokens: list[str]) -> list[str]:
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in {"sudo", "command", "env", "nohup"}:
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                i += 1
+            continue
+        if "=" in tok and not tok.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            i += 1
+            continue
+        break
+    return tokens[i:]
 
 
 def _is_dangerous_shell_command(cmd: str) -> bool:
-    """Detect common destructive shell commands while permitting safe workflows like --force-with-lease."""
+    """Detect destructive shell commands using token-aware parsing while allowing safe workflows like --force-with-lease."""
     if DANGEROUS_SHELL_RE.search(cmd):
         return True
-    if _GIT_PUSH_FORCE_RE.search(cmd):
-        return True
-    if _GIT_CLEAN_FDX_RE.search(cmd):
-        return True
-    for m in _RM_CMD_SEGMENT_RE.finditer(cmd):
-        tokens = m.group(1).split()
-        has_r = False
-        has_f = False
-        targets: list[str] = []
-        parsing_opts = True
-        for tok in tokens:
-            if parsing_opts and tok == "--":
-                parsing_opts = False
+    for raw_seg in _CMD_SPLIT_RE.split(cmd):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        tokens = _unwrap_cmd_prefix(_tokenize_segment(seg))
+        if not tokens:
+            continue
+        head = os.path.basename(tokens[0]).lower()
+        args = tokens[1:]
+
+        if head == "git":
+            idx = 0
+            while idx < len(args) and args[idx].startswith("-"):
+                opt = args[idx]
+                idx += 1
+                if opt in _GIT_GLOBAL_VALUE_OPTS and idx < len(args):
+                    idx += 1
+            if idx >= len(args):
                 continue
-            if parsing_opts and tok.startswith("--"): 
-                if tok == "--recursive":
-                    has_r = True
-                elif tok == "--force":
-                    has_f = True
-            elif parsing_opts and tok.startswith("-") and len(tok) > 1:
-                flags = tok[1:]
-                if "r" in flags or "R" in flags:
-                    has_r = True
-                if "f" in flags:
-                    has_f = True
-            else:
-                targets.append(tok.strip("\"'"))
-        if has_r and has_f and any(t in _RM_DANGEROUS_TARGETS for t in targets):
-            return True
+            subcmd = args[idx].lower()
+            subargs = args[idx + 1 :]
+            if subcmd == "reset":
+                if any(a == "--hard" for a in subargs):
+                    return True
+            elif subcmd == "push":
+                for a in subargs:
+                    if a == "--force" or a == "--delete":
+                        return True
+                    if a.startswith("-") and not a.startswith("--") and "f" in a[1:]:
+                        return True
+                    if a.startswith("+") and len(a) > 1:
+                        return True
+                    if a.startswith(":") and len(a) > 1:
+                        return True
+            elif subcmd == "clean":
+                has_f = False
+                has_d = False
+                has_x = False
+                for a in subargs:
+                    if a == "--":
+                        break
+                    if a == "--force":
+                        has_f = True
+                    elif a.startswith("-") and not a.startswith("--"):
+                        flags = a[1:]
+                        if "f" in flags:
+                            has_f = True
+                        if "d" in flags:
+                            has_d = True
+                        if "x" in flags or "X" in flags:
+                            has_x = True
+                if has_f and has_d and has_x:
+                    return True
+
+        elif head == "rm":
+            has_r = False
+            has_f = False
+            targets: list[str] = []
+            parsing_opts = True
+            for tok in args:
+                if parsing_opts and tok == "--":
+                    parsing_opts = False
+                    continue
+                if parsing_opts and tok.startswith("--"):
+                    if tok == "--recursive":
+                        has_r = True
+                    elif tok == "--force":
+                        has_f = True
+                elif parsing_opts and tok.startswith("-") and len(tok) > 1:
+                    flags = tok[1:]
+                    if "r" in flags or "R" in flags:
+                        has_r = True
+                    if "f" in flags:
+                        has_f = True
+                else:
+                    targets.append(tok)
+            if has_r and has_f and any(_is_dangerous_rm_target(t) for t in targets):
+                return True
     return False
 SENSITIVE_FILE_BASENAMES = {
     ".env",
@@ -3339,13 +3427,21 @@ def run_check_suite(
         if diff_gate_err:
             verifiers_skipped_reason = diff_gate_err
         else:
-            v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
-                root,
-                diff_ref=norm_diff,
-                preloaded_invariants=invariants,
-                preloaded_changeset=preloaded_changeset,
-            )
-            errors.extend(v_errs)
+            if preloaded_changeset is None:
+                wt_changeset, wt_err = resolve_git_changeset(root, None)
+                if wt_err:
+                    verifiers_skipped_reason = wt_err
+                    errors.append(wt_err)
+                else:
+                    preloaded_changeset = wt_changeset
+            if verifiers_skipped_reason is None:
+                v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
+                    root,
+                    diff_ref=norm_diff,
+                    preloaded_invariants=invariants,
+                    preloaded_changeset=preloaded_changeset,
+                )
+                errors.extend(v_errs)
 
     return {
         "ok": not errors,
@@ -3358,16 +3454,18 @@ def run_check_suite(
 
 
 _NON_CODE_DOC_EXTS = {".md", ".mdx", ".txt", ".rst", ".json", ".yml", ".yaml", ".toml", ".ini", ".cfg"}
-_TEST_DIR_NAMES = {"test", "tests", "__tests__", "spec", "specs"}
+_TEST_DIR_NAMES = {"test", "tests", "__tests__", "spec", "specs", "e2e", "testing", "test_utils"}
 _TEST_FILENAME_RE = re.compile(
-    r"(?:^test_[^/]+\.py$|_test\.(?:py|go|rs)$|\.(?:test|spec)\.[a-z0-9]+$|(?:Test|Tests|Spec)\.(?:java|kt|scala|cs|swift)$)",
+    r"(?:^tests?\.py$|^conftest\.py$|^test_[^/]+\.py$|_test\.(?:py|go|rs)$|[.-](?:e2e-)?(?:test|spec)\.[a-z0-9]+$|\.cy\.[a-z0-9]+$|(?:Test|Tests|Spec)\.(?:java|kt|scala|cs|swift)$)",
     re.IGNORECASE,
 )
 
 
 def _is_test_file(rel_path: str) -> bool:
     """Return True if rel_path matches standard source test file/directory conventions (excludes docs)."""
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     if not norm:
         return False
     p = Path(norm)
@@ -3380,7 +3478,11 @@ def _is_test_file(rel_path: str) -> bool:
 
 def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = None) -> list[str]:
     """Scan git diff against base_ref (or base_ref..head_ref) for test-weakening anti-patterns (JS/TS/Python)."""
-    diff_cmd = ["git", "diff", "--unified=0", base_ref, head_ref] if head_ref else ["git", "diff", "--unified=0", base_ref]
+    diff_cmd = (
+        ["git", "diff", "--relative", "--unified=0", base_ref, head_ref]
+        if head_ref
+        else ["git", "diff", "--relative", "--unified=0", base_ref]
+    )
     proc = subprocess.run(
         diff_cmd,
         cwd=root,
@@ -4605,9 +4707,17 @@ def compute_diff_digest(root: Path, base_ref: str | None = None) -> tuple[str, s
     return "working-tree", h.hexdigest(), files
 
 
+_RISK_TOKEN_ALIASES: dict[str, set[str]] = {
+    "auth": {"auth", "authentication", "authorization", "authn", "authz", "oauth"},
+    "crypto": {"crypto", "cryptography"},
+}
+
+
 def _path_matches_risk_pattern(rel_path: str, pat: str) -> bool:
-    """Match risk patterns by exact path/prefix or whole CamelCase/delimiter-split tokens (never raw substrings)."""
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    """Match risk patterns by exact path/prefix or whole CamelCase/acronym/delimiter tokens (never raw substrings)."""
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     low = norm.lower()
     pat_low = pat.lower()
     if "/" in pat_low:
@@ -4616,10 +4726,15 @@ def _path_matches_risk_pattern(rel_path: str, pat: str) -> bool:
         return low == pat_low or low.endswith(f"/{pat_low}")
     if "." in pat_low:
         return low == pat_low or low.endswith(f"/{pat_low}")
+    accepted = set(_RISK_TOKEN_ALIASES.get(pat_low, {pat_low}))
+    accepted.add(f"{pat_low}s")
+    if pat_low.endswith("s") and len(pat_low) > 2:
+        accepted.add(pat_low[:-1])
     for part in norm.split("/"):
-        camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", part)
+        camel_split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", part)
+        camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", camel_split)
         tokens = [t for t in re.split(r"[^a-z0-9]+", camel_split.lower()) if t]
-        if pat_low in tokens:
+        if any(t in accepted for t in tokens):
             return True
     return False
 

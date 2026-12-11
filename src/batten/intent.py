@@ -670,7 +670,7 @@ def resolve_git_changeset(root: Path, diff_ref: str | None) -> tuple[dict[str, A
                 return {}, f"invalid --diff ref '{cleaned}': no common merge base with HEAD"
             merge_base_sha = p_mb.stdout.strip()
             p_diff = subprocess.run(
-                ["git", "diff", "--name-status", "-z", merge_base_sha, head_sha],
+                ["git", "diff", "--relative", "--name-status", "-z", merge_base_sha, head_sha],
                 cwd=str(root), capture_output=True,
             )
             if p_diff.returncode != 0:
@@ -715,7 +715,7 @@ def resolve_git_changeset(root: Path, diff_ref: str | None) -> tuple[dict[str, A
             "all_changed": [],
         }, None
     head_sha = p_head.stdout.strip()
-    p_diff = subprocess.run(["git", "diff", "--name-status", "-z", "HEAD"], cwd=str(root), capture_output=True)
+    p_diff = subprocess.run(["git", "diff", "--relative", "--name-status", "-z", "HEAD"], cwd=str(root), capture_output=True)
     if p_diff.returncode != 0:
         detail = p_diff.stderr.decode("utf-8", errors="replace").strip()
         return {}, f"git diff HEAD failed: {detail or 'non-zero exit'}"

@@ -131,9 +131,17 @@ def compute_diff_digest(root: Path, base_ref: str | None = None) -> tuple[str, s
     return "working-tree", h.hexdigest(), files
 
 
+_RISK_TOKEN_ALIASES: dict[str, set[str]] = {
+    "auth": {"auth", "authentication", "authorization", "authn", "authz", "oauth"},
+    "crypto": {"crypto", "cryptography"},
+}
+
+
 def _path_matches_risk_pattern(rel_path: str, pat: str) -> bool:
-    """Match risk patterns by exact path/prefix or whole CamelCase/delimiter-split tokens (never raw substrings)."""
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    """Match risk patterns by exact path/prefix or whole CamelCase/acronym/delimiter tokens (never raw substrings)."""
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     low = norm.lower()
     pat_low = pat.lower()
     if "/" in pat_low:
@@ -142,10 +150,15 @@ def _path_matches_risk_pattern(rel_path: str, pat: str) -> bool:
         return low == pat_low or low.endswith(f"/{pat_low}")
     if "." in pat_low:
         return low == pat_low or low.endswith(f"/{pat_low}")
+    accepted = set(_RISK_TOKEN_ALIASES.get(pat_low, {pat_low}))
+    accepted.add(f"{pat_low}s")
+    if pat_low.endswith("s") and len(pat_low) > 2:
+        accepted.add(pat_low[:-1])
     for part in norm.split("/"):
-        camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", part)
+        camel_split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", part)
+        camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", camel_split)
         tokens = [t for t in re.split(r"[^a-z0-9]+", camel_split.lower()) if t]
-        if pat_low in tokens:
+        if any(t in accepted for t in tokens):
             return True
     return False
 
