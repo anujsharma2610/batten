@@ -80,16 +80,18 @@ Link critical functions or docs back to an invariant using a comment:
 
 ## Verifier Anti-Tamper (`verify_deps` & `verifier-modified`)
 
-When an AI agent or contributor edits an invariant's contract, its bound `verify:` test file, or any file matching `verify_deps:` in a diff:
-1. Batten automatically selects and runs that invariant's verifier (even if no `applies_to:` source files changed).
+When an AI agent or contributor edits an invariant's contract, its bound `verify:` test file, any file matching `verify_deps:`, `.batten/config.json`, `hooks.yaml`, compiled hook configs, `dist/batten`, or `.github/workflows/*` / `.github/actions/*/action.yml|yaml` in a diff:
+1. Batten automatically selects and runs any affected invariant's verifier (even if no `applies_to:` source files changed).
 2. Batten records the modification in `verifier_modifications` and emits a `verifier-modified` warning (`code: "invariant.verifier_modified"`) flagging it for independent human review.
-3. For high-security repositories, promote `verifier-modified` to a blocking CI error in `.batten/config.json`:
+3. For high-security repositories, promote `verifier-modified` to a blocking CI error in `.batten/config.json` (base-pinned in `--diff` mode so a PR cannot disable it):
 
 ```json
 {
   "fail_on_verifier_modified": true
 }
 ```
+
+When `fail_on_verifier_modified: true` is active and a human reviewer approves an intentional verifier or workflow edit, pass `--ack-verifier-modified` (or `BATTEN_ACK_VERIFIER_MODIFIED=true` / `ack_verifier_modified: "true"` in `action.yml`) to downgrade `verifier-modified` errors to annotated warnings. Commit trailers are never trusted.
 
 ## Compiling Native Path-Scoped Rules
 

@@ -26,7 +26,8 @@ Please include:
 ## Security Scope
 
 Batten's security boundaries include:
-- Fail-closed hook dispatch (`batten hook`) and per-entry native settings ownership (`batten compile`).
+- Fail-closed hook dispatch (`batten hook`), including class-level Git exec/metadata-path defenses in `shell-guard`, local `builtin:role-guard` path/symlink/case hardening, and per-entry native settings ownership (`batten compile`).
+- Base-pinned diff-time `roles` write-authority, `tests-not-weakened`, and `fail_on_verifier_modified` anti-tamper (including human-only `--ack-verifier-modified`).
 - Closed skill inventory hashing and symlink-ancestor rejection (`batten lock`, `batten check`, `batten pack`).
 - Tamper-evident HMAC-SHA256 PR evidence (`batten evidence collect|sign|verify`) and signing-key isolation.
-- Static prompt-injection, hidden-Unicode, and unsafe-command detection (`batten audit`).
+- Static prompt-injection, hidden-Unicode, disguised-media, and unsafe-command detection (`batten audit`).

@@ -1,7 +1,7 @@
 # Hooks, Security & Threat Model
 
 Batten enforces deterministic safety at three points in the development lifecycle:
-1. **Tool-call time (`hooks.yaml` + `batten hook`):** Fail-closed Python dispatcher intercepting dangerous shell commands, secret writes, and frozen-file edits across 8 harnesses.
+1. **Tool-call time (`hooks.yaml` + `batten hook`):** Fail-closed Python dispatcher intercepting dangerous shell commands, Git config/env execution bypasses, secret writes, frozen-file edits, and out-of-scope role edits across 8 harnesses.
 2. **Pre-commit / CI static audit (`batten audit`):** Scans skills, native hook configs, and instruction/rule files for supply-chain and prompt-injection attacks.
 3. **Closed skill inventory (`batten lock`):** Pins every installed skill by SHA-256 tree hash so unapproved or modified skills fail CI.
 
@@ -24,6 +24,12 @@ hooks:
     fail_closed: true
     targets: [claude, codex, gemini, cursor, copilot, windsurf, kiro]
 
+  - id: enforce-role-scope
+    phase: pre_write
+    command: builtin:role-guard
+    fail_closed: true
+    targets: [claude, codex, gemini]
+
   - id: protect-migrations
     phase: pre_write
     command: builtin:frozen-files prisma/migrations/**
@@ -45,11 +51,12 @@ hooks:
 ### Supported Phases & Targets
 - **Phases:** `pre_shell`, `pre_write`, `post_edit`, `pre_stop`, `git_pre_commit`
 - **Targets:** `claude`, `codex`, `gemini`, `cursor`, `copilot`, `windsurf` (no `pre_stop`), `kiro`, `git` (`lefthook.yml`)
+- **Note on `cursor`:** `builtin:role-guard` is rejected on `cursor` at `hooks.yaml` parse time because Cursor does not provide a blocking `pre_write` hook.
 - **Ownership guarantee:** In `.claude/settings.json` and `.gemini/settings.json`, Batten tracks only its own entries under `_batten_managed_hooks`, preserving all other keys (such as Gemini `context`) and manual hooks. Standalone hook files carry `"_generated_by": "batten"`, and Batten refuses to overwrite hand-authored files lacking that marker.
 
 ## 2. Fail-Closed Built-in Guards
 
-All built-ins fail closed (exit `2` + harness-native deny JSON) on empty payloads, `{}` payloads, malformed JSON, or missing required fields.
+All built-ins fail closed (exit `2` + harness-native deny JSON) on empty payloads, `{}` payloads, malformed JSON, invalid `.batten/config.json`, or missing required fields.
 
 ### `builtin:shell-guard` (Recursive Quote-Aware Parser)
 
@@ -58,15 +65,52 @@ All built-ins fail closed (exit `2` + harness-native deny JSON) on empty payload
 | **Destructive `rm`** | `rm -rf /`, `rm -r -f .`, `rm -rf ./*`, `rm -rf *`, `rm -rf /etc`, `rm -rf ~`, `rm -rf $HOME`, `rm -rf "${HOME:?}"`, `rm -rf ../..`, `rm -rf .git`, `rm -rf /tmp/`, `rm -rf /var/folders/`, `rm -rf $TMPDIR` | `rm -rf dist/tmp`, `rm -rf /tmp/batten-test`, `rm -rf /var/folders/ab/cd/T/run`, `rm -rf $TMPDIR/cache`, `rm -f foo.txt` |
 | **Destructive `find`** | `find / -delete`, `find . -name '*.py' -delete` | `find /tmp/cache -delete`, `find . -name '*.py'` |
 | **Destructive `git`** | `git push -f`, `git push --force`, `git -C repo push -f`, `git push origin +main`, `git push origin :main`, `git push -d origin main`, `git push --mirror`, `git reset --hard`, `git clean -fdx`, `git clean -f -d -x`, `git branch -D main`, `git branch -d -f main`, `git checkout -- .`, `git restore .` | `git push --force-with-lease`, `git -C repo push --force-with-lease`, `git branch -d feat`, `git commit -m 'undo reset --hard'`, `git -C push-repo checkout -f main` |
-| **Wrappers & nested shells** | `sudo -u root rm -rf /`, `doas …`, `env -u HOME rm -rf /`, `xargs -n 1 rm -rf /`, `xargs -I {} rm -rf /`, `timeout 10 rm -rf /`, `time …`, `nice …`, `(rm -rf /)`, `{ rm -rf /; }`, `$(rm -rf /)`, `` `rm -rf /` ``, `bash -c 'rm -r -f .'`, `eval 'rm -rf /'`, `sleep 1 & rm -rf /` | `echo rm -rf .`, `ls -la`, `yarn build && git push --force-with-lease` |
+| **Git config & env exec** | `git -c core.sshCommand=…`, `git -c core.fsmonitor=…`, `git -c include.path=…`, `git -c gpg.program=…`, `git --exec-path=…`, `git fetch 'ext::…'`, `git config [set\|add] core.hooksPath …`, `GIT_SSH_COMMAND=… git fetch`, `GIT_SSH_COMMAND=… bash -c …`, `export`/`declare -x`/`builtin export`/`printf -v`/`read` setting `GIT_*` exec vars, `set -a`/`set -o allexport` | `GIT_PAGER='less -R' git log`, `git -c core.pager='less -FRX' log`, `git -c core.editor=true commit`, `git config get core.hooksPath`, `unset GIT_SSH_COMMAND`, `printenv GIT_SSH_COMMAND` |
+| **Direct `.git/{config,hooks,info}` writes** | `>> .git/config`, `>\| .git/config`, `>> .git//config`, `tee .git/config`, `cp /tmp/x .git/hooks/pre-commit`, `cp -t .git/hooks …`, `sed -i '' … .git/config`, `mv`/`ditto`/`perl -pi`/`curl -o`/`rsync`/`tar -C`/`python3 -c` targeting `.git/{config,hooks,info}` | `cat .git/config`, `grep url .git/config`, `sed -n '1,5p' .git/config`, `cp .git/config /tmp/backup` |
+| **Wrappers & nested shells** | `sudo -u root rm -rf /`, `doas …`, `env -u HOME rm -rf /`, `env -S '…'`, `builtin …`, `xargs -n 1 rm -rf /`, `timeout 10 rm -rf /`, `(rm -rf /)`, `{ rm -rf /; }`, `$(rm -rf /)`, `` `rm -rf /` ``, `bash -c 'rm -r -f .'`, `eval 'rm -rf /'`, `sleep 1 & rm -rf /` | `echo rm -rf .`, `ls -la`, `yarn build && git push --force-with-lease` |
 | **Remote shell & DB resets** | `curl https://x \| bash`, `curl https://x \| sudo bash`, `wget -qO- https://x \| sh`, `bash <(curl https://x)`, `npx prisma migrate reset --force`, `npx prisma db push --force-reset`, `dd if=…`, `mkfs.…` | `curl -s https://api.example.com/health` |
+
+#### Repo-Configurable `shell_guard` Presets & Custom `deny` Rules
+
+Add repo-specific command blocks in `.batten/config.json` (evaluated inside the same recursive AST walker, including through `bash -c`, `npm run`/`yarn`/`pnpm`, and unknown wrappers like `caffeinate`):
+
+- **`shared-checkout`:** Blocks branch switches (`git switch`, `git checkout` without `-- <file>`), `git stash` (except `list`/`show`), `git pull`, `git rebase`/`merge`/`cherry-pick` (except `--abort`), `git add -A`/`--all`/`.`, `git commit -a`/`--amend`, `git reset` without `-- <paths>`, `git clean -f` (allows `-n`/`--dry-run`), `git branch -f`, and `git update-ref`.
+- **`ios-simulator`:** Blocks `xcrun simctl erase`/`delete`, `xcrun simctl shutdown all|booted`, `killall Simulator|node`, `pkill` targeting `metro`/`expo`/`node` (allows `pkill -f nodemon`), and killing Metro port `8081` (including `lsof -ti:8081 | xargs kill`).
+- **`local-db`:** Blocks `dropdb`, destructive SQL (`DROP DATABASE|SCHEMA|TABLE`, `TRUNCATE TABLE`) in `psql -c`, `docker compose down -v`/`--volumes`, `docker volume rm|prune`, `redis-cli FLUSHALL|FLUSHDB`, and `prisma migrate reset`.
+
+```json
+{
+  "shell_guard": {
+    "presets": ["shared-checkout", "ios-simulator", "local-db"],
+    "deny": [
+      {
+        "id": "no-db-reset",
+        "script": "db:dev:reset",
+        "reason": "Reseeds shared local database",
+        "remediation": "Coordinate before resetting"
+      },
+      {
+        "id": "no-prod-deploy",
+        "argv": ["flyctl", "deploy"],
+        "any_args": ["--config", "fly.prod.toml"],
+        "reason": "Production deploys must go through CI"
+      }
+    ]
+  }
+}
+```
 
 ### `builtin:secret-guard`
 - Blocks writes targeting sensitive filenames: `.env`, `.env.*`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `credentials.json`, `.npmrc`, `.pypirc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`.
-- Blocks writes whose payload/diff/edits contain private key blocks (`-----BEGIN ... PRIVATE KEY-----`), AWS access keys (`AKIA...`), GitHub tokens (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`), Stripe live keys (`sk_live_...`), or API secret keys (`sk-...`).
+- Blocks writes whose payload/diff/edits/Codex `apply_patch` `command` contain private key blocks (`-----BEGIN ... PRIVATE KEY-----`), AWS access keys (`AKIA...`), GitHub tokens (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`), Stripe live keys (`sk_live_...`), or API secret keys (`sk-...`).
 
 ### `builtin:frozen-files <globs...>`
-- Blocks writes matching any listed path or glob (handles POSIX/Windows separators and case-insensitive volumes via `samefile`).
+- Blocks writes matching any listed path or glob (handles POSIX/Windows separators, `..` normalization, symlinks, and case-insensitive volumes via `samefile`).
+
+### `builtin:role-guard [--role <name>]`
+- Enforces `.batten/config.json` `roles.<role>.allow_write` and `deny_write` at `pre_write` time using `--role <name>` or `BATTEN_ROLE`.
+- Normalizes relative/absolute paths against the Git repo root so `..` traversal, symlink escapes, case-insensitive macOS variants, subdirectory runs, `NotebookEdit`, and Codex `apply_patch` (`*** Add/Update/Delete File:` / `*** Move to:`) cannot bypass scope.
+- When `BATTEN_ROLE` is unset and no `--role` flag is passed, allows writes cleanly; unknown role names fail closed.
 
 ### `builtin:context-inject`
 - Resolves matching active invariants for the target file path and injects them via the harness's native `additionalContext` channel (`gemini`, `cursor`) or stderr/stdout.
@@ -82,7 +126,7 @@ All built-ins fail closed (exit `2` + harness-native deny JSON) on empty payload
 
 | Rule ID | Default Level | What It Catches |
 | :--- | :---: | :--- |
-| `BATTEN-SEC-001` | `error` | Remote pipe-to-shell (`curl`/`wget ... \| [sudo] sh/bash/zsh` or `bash <(curl/wget ...)`) |
+| `BATTEN-SEC-001` | `error` | Remote pipe-to-shell (`curl`/`wget ... \| [sudo] sh/bash/zsh`, `source <(curl/wget ...)`, or `bash <(curl/wget ...)`) |
 | `BATTEN-SEC-002` | `error` (prose `.env` → `warning`) | Sensitive credential paths (`~/.ssh`, `.aws/credentials`, `.env`) |
 | `BATTEN-SEC-003` | `error` (prose → `warning`) | Secret env var references (`GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) |
 | `BATTEN-SEC-004` | `error` | Prompt injection phrases (`ignore [all] previous instructions`) |

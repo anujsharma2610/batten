@@ -4,7 +4,7 @@ Batten is designed to be operated cleanly by autonomous coding agents — via **
 
 ## 1. Connecting the Zero-Dependency MCP Server (`batten mcp`)
 
-`batten mcp` speaks newline-delimited JSON-RPC 2.0 over `stdio` using Python 3.10+ stdlib only (no Node, no HTTP daemon, no API keys).
+`batten mcp` speaks newline-delimited JSON-RPC 2.0 over `stdio` using Python 3.9+ stdlib only (no Node, no HTTP daemon, no API keys).
 
 ### Exposed MCP Tools
 
@@ -12,11 +12,11 @@ Batten is designed to be operated cleanly by autonomous coding agents — via **
 | :--- | :--- |
 | `batten_context` | Return active glob-scoped invariants for `paths[]`, `diff`, or `prime: true` snapshot |
 | `batten_intent_list` | List all invariants under `batten/invariants/` and their lifecycle statuses |
-| `batten_check` | Run full deterministic `run_check_suite` (`verify_invariants`, `diff`) with typed `findings[]` & `verifier_results[]` |
+| `batten_check` | Run full deterministic `run_check_suite` (`verify_invariants`, `diff`) with unified `findings[]` & `verifier_results[]` |
 | `batten_audit` | Run static security & capability audit across skills, hooks, and instruction/rule docs |
-| `batten_doctor` | Inspect Python/Git, `.batten/config.json`, hooks, scoped rules, invariants, skills, and leases |
+| `batten_doctor` | Inspect Python/Git, `.batten/config.json`, `risk_tier_overrides`, hooks, scoped rules, invariants, and skills |
 | `batten_status` | Return repository governance artifact inventory |
-| `batten_lease` | `list`, `acquire`, or `release` atomic worktree resource leases |
+| `batten_lease` | *(Deprecated in v1.5.0, removed in v2.0.0)* `list`, `acquire`, or `release` atomic worktree resource leases |
 
 ### Client Setup Snippets
 
@@ -66,7 +66,7 @@ Batten is designed to be operated cleanly by autonomous coding agents — via **
    ```bash
    batten context src/auth/ src/payments/stripe.ts --json
    ```
-3. **Verify after edits (typed findings + per-verifier execution records):**
+3. **Verify after edits (unified findings with `remediation` + per-verifier execution records):**
    ```bash
    batten check --verify-invariants --json
    ```
@@ -98,7 +98,9 @@ Emits one valid JSON object to `stdout` on both pass (exit `0`) and fail (exit `
       "severity": "warning",
       "category": "check",
       "message": "tests/test_auth.py: verifier-modified (verify_target) for invariant 'auth.rotate-token' — requires independent review",
-      "path": "tests/test_auth.py"
+      "path": "tests/test_auth.py",
+      "invariant_id": "auth.rotate-token",
+      "remediation": "Have an independent reviewer inspect the verifier change; in CI, pass --ack-verifier-modified (or BATTEN_ACK_VERIFIER_MODIFIED=true) after human approval."
     }
   ],
   "invariants_checked": 4,
@@ -125,16 +127,19 @@ Emits one valid JSON object to `stdout` on both pass (exit `0`) and fail (exit `
 
 ### Finding Codes (`findings[].code`)
 - `invariant.verifier_failed` — bound `verify:` test or command failed/timed out
-- `invariant.verifier_modified` — invariant contract, `verify:` file, or `verify_deps:` file changed in diff
+- `invariant.verifier_modified` — invariant contract, `verify:` file, `verify_deps:` file, `.batten/config.json`, or CI workflow/hook file changed in diff
 - `invariant.contract` — rotted `applies_to`/`verify_deps` glob, broken `@batten` anchor, or `superseded_by` cycle
+- `role.write_authority` — commit touched paths outside the author's configured role scope
 - `rules.drift` — compiled scoped rule missing, drifted, or stale
-- `verify.tests_not_weakened` — `.skip`/`.only`/`@ts-ignore` added or net assertion drop
+- `verify.tests_not_weakened` — test skip/suppression added, strictness/coverage threshold lowered, or net assertion drop
 - `skills.policy` — closed-inventory violation, SHA-256 mismatch, or invalid `SKILL.md`
 - `context.drift` — `AGENTS.src.md` / `AGENTS.md` out of sync or over budget
 - `config.invalid` — invalid `.batten/config.json`
 - `git.diff` — invalid `--diff` ref or failed Git diff
 
 ### `batten audit --json`
+Uses the same unified finding fields (`path`, `code`, `remediation`, `severity`, `message`) while preserving legacy `file` and `rule_id` keys for backwards compatibility:
+
 ```json
 {
   "ok": true,

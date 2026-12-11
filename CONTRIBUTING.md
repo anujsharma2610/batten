@@ -4,7 +4,7 @@ Thanks for helping improve Batten. Because Batten is a security- and governance-
 
 ## Core Constraints
 
-1. **Zero runtime dependencies:** Everything under `src/batten/` and `dist/batten` must use only the Python 3.10+ standard library (`dependencies = []` in `pyproject.toml`).
+1. **Zero runtime dependencies:** Everything under `src/batten/` and `dist/batten` must use only the Python 3.9+ standard library (`dependencies = []` in `pyproject.toml`).
 2. **Fail closed:** Ambiguous, malformed, or missing security inputs (hooks, signatures, skill hashes, verifiers) must deny or fail rather than silently pass.
 3. **Byte-reproducible standalone bundle:** Any change under `src/batten/` must include an updated `dist/batten` built via `python3 bin/batten bundle --out dist/batten`.
 

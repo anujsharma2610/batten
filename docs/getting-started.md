@@ -1,6 +1,6 @@
 # Getting Started with Batten
 
-Get Batten running in any repository in under 5 minutes. You only need **Python 3.10+** (no third-party dependencies, no server, no API keys).
+Get Batten running in any repository in under 5 minutes. You only need **Python 3.9+** (no third-party dependencies, no server, no API keys — works out of the box with macOS `/usr/bin/python3`).
 
 ## 1. Install or Run Batten
 
@@ -98,7 +98,7 @@ If all three exit `0`, your workspace wiring, invariants, bound tests, compiled 
 
 ## Troubleshooting Common First-Run Issues
 
-- **`Python 3.10+ required` on macOS:** `/usr/bin/python3` may be Python 3.9. Run with Homebrew Python (`/opt/homebrew/bin/python3`) or `uvx batten`.
+- **`Python 3.9+ required`:** Batten requires Python 3.9 or newer (macOS system `/usr/bin/python3` 3.9.6 is supported). If your environment defaults to Python 3.8 or older, run with Homebrew Python (`/opt/homebrew/bin/python3`) or `uvx batten`.
 - **`Refusing to overwrite hand-authored hook file`:** Batten never clobbers hand-written hook configs that lack `_generated_by: "batten"` (or `_batten_managed_hooks` in `.claude/settings.json` / `.gemini/settings.json`). Either migrate those rules into `hooks.yaml` or remove that target from `hooks.yaml`.
 - **`exceeds hard budget of 25` skills:** Run `batten skills report` to see every discovered skill and its metadata size, then raise `max_active_skills` / `max_skill_meta_chars` in `.batten/config.json` if intentional.
 - **`invalid --diff ref: no common merge base` in CI:** Set `fetch-depth: 0` on `actions/checkout@v4` so Git has the merge-base history.

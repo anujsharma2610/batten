@@ -1,22 +1,22 @@
 # Batten — AI Agent Quick Reference (`llms.txt`)
 
-> Zero-dependency Python 3.10+ CLI for executable repository invariants, native path-scoped agent rules, fail-closed safety hooks, closed skill policies, and PR verification.
+> Zero-dependency Python 3.9+ CLI for executable repository invariants, native path-scoped agent rules, role write authority, fail-closed safety hooks, closed skill policies, and PR verification.
 
 ## Agent Session Loop
 
 1. **Session start / post-compaction:** `batten context --prime --json`
 2. **Before editing files:** `batten context <path1> <path2> --json` (loads only invariants governing those paths)
-3. **After editing files:** `batten check --verify-invariants --json` (validates invariants, runs bound tests, returns typed `findings[]` and `verifier_results[]`)
+3. **After editing files:** `batten check --verify-invariants --json` (validates invariants, runs bound tests, returns unified `findings[]` with `path`/`code`/`remediation` and `verifier_results[]`)
 4. **Before opening a PR:** `batten audit --json` and `batten doctor --json`
-5. **Parallel worktrees:** `batten lease acquire <resource> --owner <agent> --ttl 1800` / `batten lease release <resource> --owner <agent>`
-6. **MCP server (preferred when supported):** run `batten mcp` (stdio JSON-RPC 2.0) for `batten_context`, `batten_intent_list`, `batten_check`, `batten_audit`, `batten_doctor`, `batten_status`, `batten_lease`.
+5. **MCP server (preferred when supported):** run `batten mcp` (stdio JSON-RPC 2.0) for `batten_context`, `batten_intent_list`, `batten_check`, `batten_audit`, `batten_doctor`, `batten_status` (`batten_lease` is deprecated in v1.5.0).
 
 ## Key Rules When Editing a Batten-Governed Repo
 
 - Never edit `AGENTS.md` directly — edit `AGENTS.src.md` and run `batten compile`.
 - Never edit generated hook configs (`.claude/settings.json` Batten entries, `.codex/hooks.json`, `.cursor/hooks.json`, `.github/hooks/batten.json`, `.windsurf/hooks.json`, `.kiro/hooks/batten.json`, `lefthook.yml`) or generated scoped rules (`batten-*.mdc` / `batten-*.md` / `batten-*.instructions.md`) directly — edit `hooks.yaml` or `batten/invariants/` and run `batten compile`.
-- Never weaken tests (`.skip`, `.only`, `xit`, `@pytest.mark.skip`, `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, or net assertion drops) — `batten check --diff <base>` fails closed.
-- Modifying an invariant contract, a bound `verify:` test file, or a `verify_deps:` file triggers `verifier-modified` warnings (or errors if `fail_on_verifier_modified: true`).
+- Never weaken tests or compiler strictness (`.skip`, `.only`, `xit`, `@pytest.mark.skip`, `pytest.skip(`, `@unittest.skip`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `eslint-disable`, `--passWithNoTests`, `testPathIgnorePatterns`, `coverageThreshold` drops, `vitest.config.*` `passWithNoTests`/`exclude`, `tsconfig*.json` `strict: false`, or net assertion drops) — `batten check --diff <base>` fails closed.
+- Respect `roles` write boundaries in `.batten/config.json`: local `builtin:role-guard` blocks out-of-scope edits at `pre_write` time, and `batten check --diff` enforces base-pinned `roles` on every commit (including renames and evil merges).
+- Modifying an invariant contract, a bound `verify:` test file, a `verify_deps:` file, `.batten/config.json`, `hooks.yaml`, compiled hook configs, `dist/batten`, or `.github/workflows/*` / `.github/actions/*/action.yml` triggers `verifier-modified` warnings (or errors if `fail_on_verifier_modified: true`). Only a human reviewer can acknowledge via `--ack-verifier-modified` / `BATTEN_ACK_VERIFIER_MODIFIED=true` (commit trailers are ignored).
 - After adding or editing a skill under `skills/` or `.agents/skills/`, keep `SKILL.md` frontmatter within the 6 `agentskills.io` keys (`name`, `description`, `license`, `compatibility`, `metadata`, `allowed-tools`) starting on line 1, then run `batten lock`.
 
 ## File Schemas
@@ -54,15 +54,33 @@ Concise, checkable statement of the invariant.
     "high": ["src/billing-core/"],
     "low": ["generated/"]
   },
-  "fail_on_verifier_modified": false
+  "fail_on_verifier_modified": false,
+  "shell_guard": {
+    "presets": ["shared-checkout", "ios-simulator", "local-db"],
+    "deny": [
+      {
+        "id": "no-db-reset",
+        "script": "db:dev:reset",
+        "reason": "Reseeds shared dev DB",
+        "remediation": "Ask before resetting"
+      }
+    ]
+  },
+  "roles": {
+    "qa": {
+      "authors": ["qa-bot@example.com"],
+      "allow_write": ["docs/agents/**"],
+      "deny_write": ["src/**"]
+    }
+  }
 }
 ```
 Unknown keys and wrong types fail closed.
 
 ### Portable Safety Hooks (`hooks.yaml`)
 - Phases: `pre_shell`, `pre_write`, `post_edit`, `pre_stop`, `git_pre_commit`
-- Targets: `claude`, `codex`, `gemini`, `cursor`, `copilot`, `windsurf`, `kiro`, `git` (`windsurf` does not support `pre_stop`)
-- Built-in fail-closed guards: `builtin:shell-guard`, `builtin:secret-guard`, `builtin:frozen-files <globs...>`, `builtin:context-inject`
+- Targets: `claude`, `codex`, `gemini`, `cursor`, `copilot`, `windsurf`, `kiro`, `git` (`windsurf` does not support `pre_stop`; `cursor` does not support `builtin:role-guard`)
+- Built-in fail-closed guards: `builtin:shell-guard`, `builtin:secret-guard`, `builtin:frozen-files <globs...>`, `builtin:role-guard [--role <name>]`, `builtin:context-inject`
 
 ## Exit Codes
 - `0`: pass
@@ -73,9 +91,9 @@ Unknown keys and wrong types fail closed.
 - [README.md](README.md): Overview and 2-minute quickstart
 - [docs/getting-started.md](docs/getting-started.md): 5-minute walkthrough and troubleshooting
 - [docs/guides/invariants-and-rules.md](docs/guides/invariants-and-rules.md): Invariants, `verify_deps`, and native path-scoped rules
-- [docs/guides/hooks-and-security.md](docs/guides/hooks-and-security.md): Hooks, `shell-guard` matrix, and `batten audit` rules
-- [docs/guides/agent-integration.md](docs/guides/agent-integration.md): MCP setup and JSON output schemas
-- [docs/guides/ci-and-rollout.md](docs/guides/ci-and-rollout.md): Required CI checks and `BATTEN_CHANGESET_FILE`
-- [docs/guides/multi-agent-workflow.md](docs/guides/multi-agent-workflow.md): Worktrees, leases, and signed PR evidence
+- [docs/guides/hooks-and-security.md](docs/guides/hooks-and-security.md): Hooks, `shell-guard` matrix & presets, `role-guard`, and `batten audit` rules
+- [docs/guides/agent-integration.md](docs/guides/agent-integration.md): MCP setup and unified JSON output schemas
+- [docs/guides/ci-and-rollout.md](docs/guides/ci-and-rollout.md): Required CI checks, push-mode `diff_base`, `--ack-verifier-modified`, and `BATTEN_CHANGESET_FILE`
+- [docs/guides/multi-agent-workflow.md](docs/guides/multi-agent-workflow.md): Multi-agent role authority, worktrees, and signed PR evidence
 - [docs/reference/cli.md](docs/reference/cli.md): Complete CLI and schema reference
 - [docs/explanation/architecture.md](docs/explanation/architecture.md): Design principles and trust boundaries

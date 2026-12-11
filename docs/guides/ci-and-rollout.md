@@ -4,7 +4,7 @@ Batten rolls out cleanly in two phases: **contract-drift enforcement** on backen
 
 ## 1. Required CI Gate (`batten check --verify-invariants`)
 
-Use `--diff <base_ref>` in pull requests so Batten verifies only the invariants touched by the PR while still running all static integrity checks (including compiled scoped-rule drift):
+Use `--diff <base_ref>` in pull requests (and pushes) so Batten verifies only the invariants touched by the change while running all static integrity checks, role write-authority checks, `tests-not-weakened`, and `verifier-modified` detection:
 
 ```bash
 batten check --diff origin/main --verify-invariants
@@ -18,19 +18,24 @@ For GitHub Actions (`fetch-depth: 0` ensures merge-base history is present):
     fetch-depth: 0
 
 - name: Batten check (required)
-  uses: anujsharma2610/batten@v1.4.0
+  uses: anujsharma2610/batten@v1.5.0
   with:
-    diff_base: origin/main
     verify_invariants: "true"
     run_audit: "false"
 
 - name: Batten audit (advisory -> required)
-  uses: anujsharma2610/batten@v1.4.0
+  uses: anujsharma2610/batten@v1.5.0
   continue-on-error: true
   with:
     verify_invariants: "false"
     run_audit: "true"
 ```
+
+### Automatic `diff_base` Resolution in `action.yml`
+When `diff_base` is omitted in `action.yml`:
+- **`pull_request` events:** automatically uses `github.event.pull_request.base.sha`.
+- **`push` events:** automatically uses `github.event.before`. On a new feature branch where `before` is all zeros, falls back to `origin/<default_branch>`. On the default branch, fails closed if `before` is empty/all-zeros so direct-to-main pushes never silently skip anti-tamper checks. On tag pushes, falls back to `origin/<default_branch>` or `HEAD~1`.
+- **Other events (`workflow_dispatch`, etc.):** runs full-repo checks and emits a `::notice::` unless `diff_base` is passed explicitly.
 
 For machine-readable CI pipelines, pass `--json` (exit code `0` on pass, `1` on failure):
 
@@ -39,11 +44,12 @@ batten check --diff origin/main --verify-invariants --json
 batten audit --json
 ```
 
-### Fail-Closed Diff Guarantees
+### Fail-Closed Diff & Anti-Tamper Guarantees
 - `--diff <ref>` must resolve to a valid commit with a common merge base with `HEAD`. Shallow clones without merge-base history fail closed (`verifiers_skipped_reason` populated) rather than silently skipping checks.
 - Both `check_tests_not_weakened` and invariant verifier selection evaluate the exact same committed `merge_base..HEAD` range.
-- `tests-not-weakened` automatically ignores vendored Batten bundles (`bin/batten`, `dist/batten`) and any additional globs configured in `tests_not_weakened_ignore` in `.batten/config.json`.
-- Edits to an invariant contract, bound `verify:` target, or `verify_deps:` file emit `verifier-modified` warnings (or blocking errors when `"fail_on_verifier_modified": true` is set in `.batten/config.json`).
+- `tests-not-weakened` blocks TypeScript (`@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `eslint-disable`, `tsconfig*.json` strictness drops), Jest/Vitest (`.skip`/`.only`/`xit`, `--passWithNoTests`, single/multi-line `testPathIgnorePatterns`, `coverageThreshold` drops, `vitest.config.*` `passWithNoTests`/`exclude`), and Python (`@pytest.mark.skip`, `pytest.skip(`, `@unittest.skip`, `@unittest.skipUnless`) weakenings plus net assertion drops. Conditional `@pytest.mark.skipif` / `@unittest.skipIf` emit advisory warnings. It auto-ignores `bin/batten`, `dist/batten`, and base-pinned `tests_not_weakened_ignore`.
+- **Base-pinned `roles` & `fail_on_verifier_modified`:** Both `.batten/config.json` `roles` and `fail_on_verifier_modified: true` are loaded from the merge base so a PR cannot widen its own role permissions or disable tamper protection. Role checks use `--diff-merges=remerge` so clean merges pass while evil merges, conflict resolutions, and `git mv` renames out of protected paths fail.
+- **Human-only acknowledgement (`--ack-verifier-modified`):** Edits to invariant contracts, `verify:` targets, `verify_deps:`, `.batten/config.json`, `hooks.yaml`, compiled hook configs, `dist/batten`, or `.github/workflows/*` / `.github/actions/*/action.yml|yaml` emit `verifier-modified` findings. When `fail_on_verifier_modified: true` is active, only a human reviewer passing `--ack-verifier-modified` (or `BATTEN_ACK_VERIFIER_MODIFIED=true` / `ack_verifier_modified: "true"` in `action.yml`) can downgrade those errors to annotated warnings; commit trailers are never trusted.
 
 ## 2. Writing Diff-Scoped Verifiers with `BATTEN_CHANGESET_FILE`
 
