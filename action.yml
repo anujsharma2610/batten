@@ -38,6 +38,7 @@ runs:
         BATTEN_ACK_VERIFIER_MODIFIED_INPUT: ${{ inputs.ack_verifier_modified }}
         BATTEN_EVENT_NAME: ${{ github.event_name }}
         BATTEN_REF: ${{ github.ref }}
+        BATTEN_REF_TYPE: ${{ github.ref_type }}
         BATTEN_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         BATTEN_PUSH_BEFORE: ${{ github.event.before }}
         BATTEN_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -71,11 +72,11 @@ runs:
           PYTHON_BIN="$(command -v python)"
         fi
         if [ -z "$PYTHON_BIN" ]; then
-          echo "::error::Python 3.10+ is required to run Batten."
+          echo "::error::Python 3.9+ is required to run Batten."
           exit 1
         fi
-        if ! "$PYTHON_BIN" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1; then
-          echo "::error::Python 3.10+ is required to run Batten."
+        if ! "$PYTHON_BIN" -c "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)" >/dev/null 2>&1; then
+          echo "::error::Python 3.9+ is required to run Batten."
           exit 1
         fi
 
@@ -88,6 +89,14 @@ runs:
             DEFAULT_BRANCH="${BATTEN_DEFAULT_BRANCH:-main}"
             if [ -n "$BATTEN_PUSH_BEFORE" ] && [ "$BATTEN_PUSH_BEFORE" != "$ZERO_SHA" ]; then
               EFFECTIVE_DIFF_BASE="$BATTEN_PUSH_BEFORE"
+            elif [ "$BATTEN_REF_TYPE" = "tag" ] || [[ "$BATTEN_REF" == refs/tags/* ]]; then
+              if git rev-parse --verify "origin/$DEFAULT_BRANCH" >/dev/null 2>&1; then
+                EFFECTIVE_DIFF_BASE="origin/$DEFAULT_BRANCH"
+              elif git rev-parse --verify "HEAD~1" >/dev/null 2>&1; then
+                EFFECTIVE_DIFF_BASE="HEAD~1"
+              else
+                echo "::notice::Tag push '$BATTEN_REF' has no prior commit ref; skipping diff-scoped checks."
+              fi
             elif [ "$BATTEN_REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
               echo "::error::Cannot resolve push diff_base on default branch '$DEFAULT_BRANCH' (before SHA is empty or all zeros). Fetch full history or pass diff_base explicitly."
               exit 1
@@ -99,6 +108,8 @@ runs:
                 exit 1
               fi
             fi
+          else
+            echo "::notice::Event '$BATTEN_EVENT_NAME' has no diff_base; running full-repo checks without diff-scoped anti-tamper."
           fi
         fi
 

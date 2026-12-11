@@ -10,8 +10,9 @@ from typing import Any
 
 from .config import load_batten_config
 from .context import check_context
+from .evidence import _path_matches_risk_pattern
 from .hooks import parse_simple_hooks_yaml
-from .intent import _glob_matches, _iter_repo_files, check_invariants
+from .intent import _iter_repo_files, check_invariants
 from .rules import check_invariant_rules_drift
 from .shed import analyze_shedding
 from .skills import check_skills, check_skills_lock
@@ -32,7 +33,7 @@ AGENT_CLIS = ("claude", "codex", "gemini", "cursor", "gh", "kiro", "opencode", "
 
 
 def _validate_risk_tier_override_patterns(root: Path, overrides: dict[str, list[str]]) -> tuple[list[str], list[str]]:
-    """Validate risk_tier_overrides glob patterns for syntax errors and zero-match patterns."""
+    """Validate risk_tier_overrides patterns using the same prefix/token matcher used at runtime."""
     if not overrides:
         return [], []
     errors: list[str] = []
@@ -43,7 +44,7 @@ def _validate_risk_tier_override_patterns(root: Path, overrides: dict[str, list[
             if pat.startswith("/") or ".." in Path(pat).parts or "***" in pat or pat.count("[") != pat.count("]"):
                 errors.append(f"malformed risk_tier_overrides.{tier} pattern '{pat}'")
                 continue
-            if repo_files and not any(_glob_matches(f, pat) for f in repo_files):
+            if repo_files and not any(_path_matches_risk_pattern(f, pat) for f in repo_files):
                 warnings.append(f"risk_tier_overrides.{tier} pattern '{pat}' matches 0 repository files")
     return errors, warnings
 
@@ -56,12 +57,12 @@ def run_doctor(root: Path, *, include_shed: bool = False) -> dict[str, Any]:
         checks.append({"name": name, "status": status, "detail": detail})
 
     # 1. Python & Git runtime
-    py_ok = sys.version_info >= (3, 10)
+    py_ok = sys.version_info >= (3, 9)
     add(
         "python",
         "ok" if py_ok else "error",
         f"Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-        + ("" if py_ok else " (requires >=3.10)"),
+        + ("" if py_ok else " (requires >=3.9)"),
     )
     git_bin = shutil.which("git")
     if git_bin:

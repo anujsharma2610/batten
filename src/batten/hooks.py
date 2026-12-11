@@ -292,12 +292,16 @@ def _extract_shell_substitutions(cmd: str) -> list[str]:
 
 
 _BENIGN_GIT_PAGER_EDITOR = {"cat", "true", "less", ":"}
+_BENIGN_LESS_FLAGS_RE = re.compile(r"^-[RFXSMir]+$")
 _GIT_ALWAYS_EXEC_KEYS = {
     "core.sshcommand",
     "core.fsmonitor",
     "core.hookspath",
+    "core.gitproxy",
     "diff.external",
     "core.askpass",
+    "gpg.program",
+    "uploadpack.packobjectshook",
 }
 _GIT_PAGER_EDITOR_KEYS = {"core.editor", "core.pager", "sequence.editor"}
 _GIT_ALWAYS_EXEC_ENVS = {
@@ -306,35 +310,58 @@ _GIT_ALWAYS_EXEC_ENVS = {
     "GIT_EXTERNAL_DIFF",
     "GIT_ASKPASS",
     "GIT_SEQUENCE_EDITOR",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_DIR",
 }
 _GIT_PAGER_EDITOR_ENVS = {"GIT_EDITOR", "GIT_PAGER", "EDITOR", "PAGER"}
 _GIT_CONFIG_READONLY_FLAGS = {
     "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l",
     "--unset", "--unset-all", "--remove-section", "--rename-section",
 }
+_GIT_CONFIG_READONLY_SUBCMDS = {"get", "list", "unset", "unset-all", "rename-section", "remove-section"}
+_GIT_CONFIG_WRITE_SUBCMDS = {"set", "add", "replace-all"}
 _GIT_CONFIG_VALUE_FLAGS = {"-f", "--file", "--blob", "--type", "--default"}
 _PRESET_EXTRA_HEADS: dict[str, set[str]] = {
     "shared-checkout": {"git"},
     "ios-simulator": {"xcrun", "killall", "pkill", "kill"},
     "local-db": {"dropdb", "psql", "docker", "docker-compose", "redis-cli", "prisma", "npx", "yarn", "pnpm", "npm"},
 }
-_PKG_RUNNER_VALUE_FLAGS = {"--cwd", "-C", "--prefix", "--filter", "-F", "--dir"}
+_PKG_RUNNER_VALUE_FLAGS = {"--cwd", "-C", "--prefix", "--filter", "-F", "--dir", "--workspace", "-w"}
 
 
 def _is_benign_pager_or_editor(val: str) -> bool:
     v = val.strip()
     if not v:
         return True
-    if any(ch in v for ch in " \t\r\n;|&$`()<>'\"\\"):
+    if any(ch in v for ch in "\t\r\n;|&$`()<>'\"\\"):
         return False
-    return os.path.basename(v).lower() in _BENIGN_GIT_PAGER_EDITOR
+    parts = v.split()
+    head = os.path.basename(parts[0]).lower()
+    if len(parts) == 1:
+        return head in _BENIGN_GIT_PAGER_EDITOR
+    if head == "less":
+        return all(bool(_BENIGN_LESS_FLAGS_RE.fullmatch(p)) for p in parts[1:])
+    return False
 
 
-def _is_dangerous_git_config_key(key: str) -> bool:
-    k = key.strip().lower()
-    if k in _GIT_ALWAYS_EXEC_KEYS or k in _GIT_PAGER_EDITOR_KEYS or k == "credential.helper":
+def _is_always_exec_git_key(k: str) -> bool:
+    if k in _GIT_ALWAYS_EXEC_KEYS:
         return True
-    if k.startswith("alias.") or k.endswith(".textconv"):
+    if k.startswith("include.") or k.startswith("includeif."):
+        return True
+    if k.endswith(".textconv") or k.endswith(".uploadpack") or k.endswith(".receivepack"):
+        return True
+    if k.startswith("gpg.") and k.endswith(".program"):
+        return True
+    if k.startswith("diff.") and k.endswith(".command"):
+        return True
+    if k.startswith("merge.") and k.endswith(".driver"):
+        return True
+    if k.startswith("protocol.") and k.endswith(".allow") and k != "protocol.file.allow":
         return True
     if k.startswith("filter.") and (k.endswith(".clean") or k.endswith(".smudge") or k.endswith(".process")):
         return True
@@ -343,15 +370,19 @@ def _is_dangerous_git_config_key(key: str) -> bool:
     return False
 
 
+def _is_dangerous_git_config_key(key: str) -> bool:
+    k = key.strip().lower()
+    if _is_always_exec_git_key(k) or k in _GIT_PAGER_EDITOR_KEYS or k == "credential.helper":
+        return True
+    if k.startswith("alias."):
+        return True
+    return False
+
+
 def _check_git_config_kv(key: str, val: str, source: str) -> str | None:
     k = key.strip().lower()
     v = val.strip()
-    if (
-        k in _GIT_ALWAYS_EXEC_KEYS
-        or k.endswith(".textconv")
-        or (k.startswith("filter.") and (k.endswith(".clean") or k.endswith(".smudge") or k.endswith(".process")))
-        or ((k.startswith("difftool.") or k.startswith("mergetool.")) and k.endswith(".cmd"))
-    ):
+    if _is_always_exec_git_key(k):
         if v:
             return f"Blocked dangerous git config via {source} ('{key}')"
         return None
@@ -443,10 +474,15 @@ def _split_pos_and_flags(args: list[str]) -> tuple[set[str], list[str]]:
 
 
 def _parse_git_command(args: list[str], env_vars: dict[str, str]) -> tuple[str | None, str, list[str]]:
-    """Inspect git global options (-c, --config-env) and return (block_reason, subcmd, subargs)."""
+    """Inspect git global options (-c, --config-env, --exec-path) and return (block_reason, subcmd, subargs)."""
     idx = 0
     while idx < len(args) and args[idx].startswith("-"):
         opt = args[idx]
+        if opt == "--exec-path" or opt.startswith("--exec-path="):
+            if opt.startswith("--exec-path=") and opt[len("--exec-path="):].strip():
+                return "Blocked dangerous git --exec-path override", "", []
+            if opt == "--exec-path" and idx + 1 < len(args) and not args[idx + 1].startswith("-"):
+                return "Blocked dangerous git --exec-path override", "", []
         if opt == "-c":
             if idx + 1 < len(args):
                 spec = args[idx + 1]
@@ -494,7 +530,11 @@ def _parse_git_command(args: list[str], env_vars: dict[str, str]) -> tuple[str |
             idx += 1
     if idx >= len(args):
         return None, "", []
-    return None, args[idx].lower(), args[idx + 1 :]
+    subcmd = args[idx].lower()
+    subargs = args[idx + 1 :]
+    if any(a.lower().startswith("ext::") for a in subargs):
+        return "Blocked git ext:: remote helper execution", "", []
+    return None, subcmd, subargs
 
 
 def _match_package_script(head: str, args: list[str], script_name: str) -> tuple[bool, list[str]]:
@@ -508,16 +548,90 @@ def _match_package_script(head: str, args: list[str], script_name: str) -> tuple
             idx += 1
     if idx >= len(args):
         return False, []
+    if head == "yarn" and args[idx] == "workspace" and idx + 2 < len(args):
+        idx += 2
+        while idx < len(args) and args[idx].startswith("-"):
+            opt = args[idx]
+            idx += 1
+            if opt in _PKG_RUNNER_VALUE_FLAGS and idx < len(args):
+                idx += 1
+        if idx >= len(args):
+            return False, []
     if head == "npm":
-        if args[idx] in {"run", "run-script"} and idx + 1 < len(args) and args[idx + 1] == script_name:
-            return True, args[idx + 2 :]
+        if args[idx] in {"run", "run-script", "rum", "urn"}:
+            idx += 1
+            while idx < len(args) and args[idx].startswith("-"):
+                opt = args[idx]
+                idx += 1
+                if opt in _PKG_RUNNER_VALUE_FLAGS and idx < len(args):
+                    idx += 1
+            if idx < len(args) and args[idx] == script_name:
+                return True, args[idx + 1 :]
         return False, []
     # yarn / pnpm
-    if args[idx] == "run" and idx + 1 < len(args) and args[idx + 1] == script_name:
-        return True, args[idx + 2 :]
+    if args[idx] == "run":
+        idx += 1
+        while idx < len(args) and args[idx].startswith("-"):
+            opt = args[idx]
+            idx += 1
+            if opt in _PKG_RUNNER_VALUE_FLAGS and idx < len(args):
+                idx += 1
+        if idx < len(args) and args[idx] == script_name:
+            return True, args[idx + 1 :]
+        return False, []
     if args[idx] == script_name:
         return True, args[idx + 1 :]
     return False, []
+
+
+def _split_pos_and_flags_with_values(args: list[str], value_flags: set[str]) -> tuple[set[str], list[str]]:
+    flags: set[str] = set()
+    pos: list[str] = []
+    after_dd = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if not after_dd and tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if not after_dd and tok.startswith("-"):
+            if tok.startswith("--"):
+                flag_name = tok.split("=", 1)[0]
+                flags.add(flag_name)
+                if "=" not in tok and flag_name in value_flags and i + 1 < len(args):
+                    i += 2
+                    continue
+            elif len(tok) > 1:
+                flags.add(tok)
+                for ch in tok[1:]:
+                    flags.add(f"-{ch}")
+                if tok in value_flags and i + 1 < len(args):
+                    i += 2
+                    continue
+            i += 1
+            continue
+        pos.append(tok)
+        i += 1
+    return flags, pos
+
+
+def _has_long_prefix(flags: set[str], prefix: str) -> bool:
+    return any(f.startswith(prefix) for f in flags if f.startswith("--"))
+
+
+def _docker_compose_down_volumes(subargs: list[str]) -> bool:
+    val_opts = {"-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory", "--ansi", "--progress"}
+    i = 0
+    while i < len(subargs) and subargs[i].startswith("-"):
+        opt = subargs[i]
+        i += 1
+        if "=" not in opt and opt in val_opts and i < len(subargs):
+            i += 1
+    if i < len(subargs) and subargs[i] == "down":
+        flags = _expand_flags(subargs[i + 1 :])
+        return bool(flags & {"-v", "--volumes"})
+    return False
 
 
 def _check_shell_guard_presets(
@@ -531,7 +645,12 @@ def _check_shell_guard_presets(
         return None
     if "shared-checkout" in presets and head == "git":
         _, subcmd, subargs = _parse_git_command(args, env_vars)
-        flags, pos = _split_pos_and_flags(subargs)
+        if subcmd == "commit":
+            flags, pos = _split_pos_and_flags_with_values(
+                subargs, {"-m", "--message", "-F", "--file", "-C", "-c", "--author", "--date", "-t", "--template", "-S"}
+            )
+        else:
+            flags, pos = _split_pos_and_flags(subargs)
         if subcmd == "stash":
             if not (pos and pos[0] in {"list", "show"}):
                 return "[shared-checkout] Blocked 'git stash' in shared checkout (only 'list'/'show' allowed)."
@@ -541,32 +660,61 @@ def _check_shell_guard_presets(
         elif subcmd in {"merge", "cherry-pick"}:
             if "--abort" not in flags:
                 return f"[shared-checkout] Blocked 'git {subcmd}' in shared checkout (only '--abort' allowed)."
+        elif subcmd == "pull":
+            return "[shared-checkout] Blocked 'git pull' in shared checkout (mutates shared branch/tree)."
         elif subcmd == "add":
-            if (flags & {"-A", "--all", "-u", "--update"}) or any(p in {".", "./", ":/", ":"} for p in pos):
+            if (
+                (flags & {"-A", "--all", "-u", "--update", "--no-ignore-removal"})
+                or _has_long_prefix(flags, "--al")
+                or any(p in {".", "./", ":/", ":"} for p in pos)
+            ):
                 return "[shared-checkout] Blocked broad 'git add' in shared checkout; stage explicit file paths instead."
         elif subcmd == "commit":
-            if flags & {"-a", "--all", "--amend"}:
+            if (flags & {"-a", "--all", "--amend"}) or _has_long_prefix(flags, "--amen") or _has_long_prefix(flags, "--al"):
                 return "[shared-checkout] Blocked 'git commit -a/--all/--amend' in shared checkout; commit explicit paths with --only."
         elif subcmd == "switch":
             return "[shared-checkout] Blocked 'git switch' in shared checkout."
         elif subcmd == "checkout":
-            if "--" not in subargs or (flags & {"-b", "-B"}):
-                return "[shared-checkout] Blocked branch-switching 'git checkout' in shared checkout (use '-- <file>' for single-file restore)."
+            if "--" not in subargs or (flags & {"-b", "-B"}) or any(p in {":/", ":"} for p in pos):
+                return "[shared-checkout] Blocked branch-switching/broad 'git checkout' in shared checkout (use '-- <file>' for single-file restore)."
+        elif subcmd == "restore":
+            if any(p in {":/", ":"} for p in pos):
+                return "[shared-checkout] Blocked broad 'git restore' in shared checkout."
         elif subcmd == "reset":
             if "--" not in subargs:
                 return "[shared-checkout] Blocked 'git reset' without '-- <paths>' in shared checkout."
+        elif subcmd == "clean":
+            if flags & {"-f", "--force"}:
+                return "[shared-checkout] Blocked 'git clean -f' in shared checkout."
+        elif subcmd == "branch":
+            if flags & {"-f", "--force"}:
+                return "[shared-checkout] Blocked 'git branch -f/--force' in shared checkout."
+        elif subcmd == "update-ref":
+            return "[shared-checkout] Blocked 'git update-ref' in shared checkout."
 
     if "ios-simulator" in presets:
-        if head == "xcrun" and len(args) >= 3 and args[0] == "simctl" and args[1] in {"erase", "delete", "shutdown"}:
-            if any(a in {"all", "booted"} for a in args[2:]):
-                return f"[ios-simulator] Blocked 'xcrun simctl {args[1]} all/booted' (affects shared simulators)."
+        if head == "xcrun":
+            xi = 0
+            while xi < len(args) and args[xi].startswith("-"):
+                opt = args[xi]
+                xi += 1
+                if opt in {"--sdk", "--toolchain"} and xi < len(args):
+                    xi += 1
+            if xi + 2 < len(args) and args[xi] == "simctl":
+                sim_action = args[xi + 1]
+                sim_targets = args[xi + 2 :]
+                if sim_action in {"erase", "delete"}:
+                    return f"[ios-simulator] Blocked 'xcrun simctl {sim_action}' (destroys simulator state)."
+                if sim_action == "shutdown" and any(a in {"all", "booted"} for a in sim_targets):
+                    return "[ios-simulator] Blocked 'xcrun simctl shutdown all/booted' (affects shared simulators)."
         if head == "killall":
             _, pos = _split_pos_and_flags(args)
             if any(p.lower() in {"simulator", "node"} for p in pos):
                 return "[ios-simulator] Blocked 'killall Simulator/node' (kills shared simulator or Metro server)."
         if head == "pkill":
-            if any("metro" in a.lower() for a in args):
-                return "[ios-simulator] Blocked 'pkill' targeting Metro."
+            low_args = " ".join(args).lower()
+            if any(tok in low_args for tok in ("metro", "expo", "node")):
+                return "[ios-simulator] Blocked 'pkill' targeting Metro/Expo/node."
         if head == "kill":
             if re.search(r"(?:^|[:\s])8081\b", raw_seg):
                 return "[ios-simulator] Blocked killing process on shared Metro port 8081."
@@ -586,17 +734,13 @@ def _check_shell_guard_presets(
                 if sql and re.search(r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b", sql, re.IGNORECASE):
                     return "[local-db] Blocked destructive SQL in 'psql -c' against shared local database."
         if head == "docker":
-            if len(args) >= 2 and args[0] == "compose" and args[1] == "down":
-                flags = _expand_flags(args[2:])
-                if flags & {"-v", "--volumes"}:
-                    return "[local-db] Blocked 'docker compose down -v/--volumes' (destroys DB volumes)."
+            if len(args) >= 2 and args[0] == "compose" and _docker_compose_down_volumes(args[1:]):
+                return "[local-db] Blocked 'docker compose down -v/--volumes' (destroys DB volumes)."
             if len(args) >= 2 and args[0] == "volume" and args[1] in {"rm", "prune"}:
                 return f"[local-db] Blocked 'docker volume {args[1]}' (destroys DB volumes)."
         if head == "docker-compose":
-            if args and args[0] == "down":
-                flags = _expand_flags(args[1:])
-                if flags & {"-v", "--volumes"}:
-                    return "[local-db] Blocked 'docker-compose down -v/--volumes' (destroys DB volumes)."
+            if _docker_compose_down_volumes(args):
+                return "[local-db] Blocked 'docker-compose down -v/--volumes' (destroys DB volumes)."
         if head == "redis-cli":
             if any(a.upper() in {"FLUSHALL", "FLUSHDB"} for a in args):
                 return "[local-db] Blocked 'redis-cli FLUSHALL/FLUSHDB' against shared local Redis."
@@ -727,6 +871,19 @@ def _check_tokens_dangerous(
                 return reason
         return None
 
+    if head == "export":
+        exported: dict[str, str] = {}
+        for a in args:
+            if a.startswith("-"):
+                continue
+            if "=" in a:
+                ek, _, ev = a.partition("=")
+                exported[ek] = ev
+        exp_reason = _check_git_env_vars(exported)
+        if exp_reason:
+            return exp_reason
+        return None
+
     if head == "git":
         env_reason = _check_git_env_vars(env_map)
         if env_reason:
@@ -735,16 +892,18 @@ def _check_tokens_dangerous(
         if cfg_reason:
             return cfg_reason
         if subcmd == "config":
-            if not any(a in _GIT_CONFIG_READONLY_FLAGS for a in subargs):
+            cfg_sub = subargs[0].lower() if subargs and not subargs[0].startswith("-") else ""
+            if cfg_sub not in _GIT_CONFIG_READONLY_SUBCMDS and not any(a in _GIT_CONFIG_READONLY_FLAGS for a in subargs):
+                scan_args = subargs[1:] if cfg_sub in _GIT_CONFIG_WRITE_SUBCMDS else subargs
                 pos_cfg: list[str] = []
                 j = 0
-                while j < len(subargs):
-                    tok = subargs[j]
+                while j < len(scan_args):
+                    tok = scan_args[j]
                     if tok == "--":
-                        pos_cfg.extend(subargs[j + 1 :])
+                        pos_cfg.extend(scan_args[j + 1 :])
                         break
                     if tok.startswith("-"):
-                        j += 2 if (tok in _GIT_CONFIG_VALUE_FLAGS and j + 1 < len(subargs)) else 1
+                        j += 2 if (tok in _GIT_CONFIG_VALUE_FLAGS and j + 1 < len(scan_args)) else 1
                         continue
                     pos_cfg.append(tok)
                     j += 1
@@ -959,7 +1118,8 @@ def _check_shell_ast(
             return reason
         parsed_stages.append((tokens, op))
 
-    # Inspect adjacent pipeline stages (`left | right`) for remote curl/wget or echo/printf piped to a shell
+    # Inspect adjacent pipeline stages (`left | right`) for remote curl/wget, echo/printf piped to a shell, or lsof :8081 | xargs kill
+    presets_active = set((shell_guard_cfg or {}).get("presets", []))
     for idx in range(len(parsed_stages) - 1):
         left_tokens, op = parsed_stages[idx]
         right_tokens, _ = parsed_stages[idx + 1]
@@ -967,6 +1127,9 @@ def _check_shell_ast(
             continue
         left_head = os.path.basename(left_tokens[0]).lower()
         right_head = os.path.basename(right_tokens[0]).lower()
+        if "ios-simulator" in presets_active and left_head == "lsof":
+            if any("8081" in t for t in left_tokens[1:]) and right_head == "kill":
+                return "[ios-simulator] Blocked killing process on shared Metro port 8081 via pipe."
         if right_head in _SHELL_INTERPRETERS:
             if left_head in ("curl", "wget"):
                 return f"Blocked remote pipe-to-shell ({left_head} | {right_head})"
@@ -1521,36 +1684,70 @@ def _strip_dot_slash(raw: str) -> str:
     return raw
 
 
-def _normalize_hook_path(raw_val: str, cwd: Path) -> str:
-    raw = raw_val.strip().replace("\\", "/")
+def _resolve_hook_root(cwd: Path) -> Path:
+    """Resolve the Git repository root when a hook is invoked from a subdirectory, falling back to cwd."""
     try:
-        p = Path(raw_val.strip())
-        if p.is_absolute():
-            return p.resolve().relative_to(cwd.resolve()).as_posix()
-    except ValueError:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            top = Path(proc.stdout.strip()).resolve()
+            if top.is_dir():
+                return top
+    except (OSError, subprocess.TimeoutExpired):
         pass
-    return _strip_dot_slash(raw)
+    return cwd.resolve()
 
 
-def _extract_target_path(tool_input: dict[str, Any], payload: dict[str, Any], cwd: Path) -> str | None:
+def _normalize_hook_path(raw_val: str, cwd: Path, repo_root: Path | None = None) -> str:
+    raw = raw_val.strip().replace("\\", "/")
+    if not raw:
+        return ""
+    root_resolved = (repo_root or cwd).resolve()
+    p = Path(raw)
+    candidate = p if p.is_absolute() else (cwd / p)
+    try:
+        resolved = candidate.resolve()
+        return _strip_dot_slash(resolved.relative_to(root_resolved).as_posix())
+    except ValueError:
+        # Escapes repo root (via '..' or symlink) — return explicit '../' sentinel so guards fail closed
+        try:
+            resolved_str = candidate.resolve().as_posix().lstrip("/")
+        except OSError:
+            resolved_str = raw.lstrip("/")
+        return f"../{resolved_str}"
+    except OSError:
+        return _strip_dot_slash(raw)
+
+
+def _extract_target_path(
+    tool_input: dict[str, Any],
+    payload: dict[str, Any],
+    cwd: Path,
+    repo_root: Path | None = None,
+) -> str | None:
     for container in (tool_input, payload):
-        for key in ("file_path", "path", "target_file", "filename", "file"):
+        for key in ("file_path", "notebook_path", "path", "target_file", "filename", "file"):
             val = container.get(key)
             if isinstance(val, str) and val.strip():
-                return _normalize_hook_path(val, cwd)
+                return _normalize_hook_path(val, cwd, repo_root=repo_root)
     return None
 
 
 _APPLY_PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$")
 
 
-def _extract_patch_paths(content: str, cwd: Path) -> list[str]:
+def _extract_patch_paths(content: str, cwd: Path, repo_root: Path | None = None) -> list[str]:
     """Extract all target paths from Codex apply_patch headers (Add/Update/Delete File and Move to)."""
     paths: list[str] = []
     for line in content.splitlines():
         m = _APPLY_PATCH_HEADER_RE.match(line.strip())
         if m:
-            norm = _normalize_hook_path(m.group(1), cwd)
+            norm = _normalize_hook_path(m.group(1), cwd, repo_root=repo_root)
             if norm and norm not in paths:
                 paths.append(norm)
     return paths
@@ -1558,7 +1755,7 @@ def _extract_patch_paths(content: str, cwd: Path) -> list[str]:
 
 def _extract_write_content(tool_input: dict[str, Any], payload: dict[str, Any]) -> str:
     parts: list[str] = []
-    content_keys = ("content", "new_string", "new_str", "new_text", "text", "patch", "diff", "replacement")
+    content_keys = ("content", "new_string", "new_str", "new_text", "new_source", "text", "patch", "diff", "replacement", "command", "input")
     for container in (tool_input, payload):
         for key in content_keys:
             val = container.get(key)
@@ -1664,6 +1861,7 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
             return _allow(adapter, phase=phase)
 
     tool_input = _extract_payload_input(payload)
+    repo_root = _resolve_hook_root(cwd)
 
     # Built-in fail-closed shell guard when phase == pre_shell
     if phase == "pre_shell":
@@ -1676,21 +1874,21 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
         )
         if not isinstance(shell_cmd, str) or not shell_cmd.strip():
             return _deny(adapter, "Missing shell command in pre_shell payload (fail-closed).", phase=phase)
-        cfg, cfg_errs = load_batten_config(cwd)
+        cfg, cfg_errs = load_batten_config(repo_root)
         if cfg_errs:
             return _deny(adapter, f"Invalid .batten/config.json (fail-closed): {'; '.join(cfg_errs)}", phase=phase)
         block_reason = _check_shell_command(shell_cmd, shell_guard_cfg=cfg.get("shell_guard"))
         if block_reason:
-            if block_reason.startswith("["):
+            if block_reason.startswith("[") or block_reason.startswith("Blocked dangerous shell command"):
                 return _deny(adapter, block_reason, phase=phase)
             return _deny(adapter, f"Blocked dangerous shell command ({block_reason}): {shell_cmd}", phase=phase)
 
     # Built-in pre_write / post_edit guards
     builtin = command[0] if command else ""
     if builtin == "builtin:secret-guard":
-        target_path = _extract_target_path(tool_input, payload, cwd)
+        target_path = _extract_target_path(tool_input, payload, cwd, repo_root=repo_root)
         content = _extract_write_content(tool_input, payload)
-        patch_paths = _extract_patch_paths(content, cwd)
+        patch_paths = _extract_patch_paths(content, cwd, repo_root=repo_root)
         if phase == "pre_write" and not target_path and not patch_paths and not content:
             return _deny(adapter, "Missing file path or content in pre_write payload (fail-closed).", phase=phase)
         candidates = [target_path] if target_path else []
@@ -1712,8 +1910,8 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
         patterns = command[1:]
         if not patterns:
             return _deny(adapter, "builtin:frozen-files requires at least one path or glob pattern.", phase=phase)
-        target_path = _extract_target_path(tool_input, payload, cwd)
-        patch_paths = _extract_patch_paths(_extract_write_content(tool_input, payload), cwd)
+        target_path = _extract_target_path(tool_input, payload, cwd, repo_root=repo_root)
+        patch_paths = _extract_patch_paths(_extract_write_content(tool_input, payload), cwd, repo_root=repo_root)
         candidates = [target_path] if target_path else []
         for pp in patch_paths:
             if pp not in candidates:
@@ -1721,7 +1919,7 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
         if not candidates:
             return _deny(adapter, "Missing file path in pre_write payload for frozen-files check (fail-closed).", phase=phase)
         for cand in candidates:
-            reason = _check_frozen_files(cand, patterns, cwd=cwd)
+            reason = _check_frozen_files(cand, patterns, cwd=repo_root)
             if reason:
                 return _deny(adapter, reason, phase=phase)
         return _allow(adapter, phase=phase)
@@ -1742,7 +1940,7 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
             i += 1
         if not role_name:
             role_name = os.environ.get("BATTEN_ROLE", "").strip()
-        cfg, cfg_errs = load_batten_config(cwd)
+        cfg, cfg_errs = load_batten_config(repo_root)
         if cfg_errs:
             return _deny(adapter, f"Invalid .batten/config.json (fail-closed): {'; '.join(cfg_errs)}", phase=phase)
         if not role_name:
@@ -1751,8 +1949,8 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
         if role_name not in roles:
             return _deny(adapter, f"Unknown role '{role_name}' in .batten/config.json (fail-closed).", phase=phase)
         role_rule = roles[role_name]
-        target_path = _extract_target_path(tool_input, payload, cwd)
-        patch_paths = _extract_patch_paths(_extract_write_content(tool_input, payload), cwd)
+        target_path = _extract_target_path(tool_input, payload, cwd, repo_root=repo_root)
+        patch_paths = _extract_patch_paths(_extract_write_content(tool_input, payload), cwd, repo_root=repo_root)
         candidates = [target_path] if target_path else []
         for pp in patch_paths:
             if pp not in candidates:
@@ -1761,15 +1959,30 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
             return _deny(adapter, "Missing file path in pre_write payload for role-guard (fail-closed).", phase=phase)
         allow_globs = role_rule.get("allow_write", [])
         deny_globs = role_rule.get("deny_write", [])
+        case_insensitive = _is_case_insensitive_fs(repo_root)
+
+        def _role_glob_match(path_str: str, pattern: str) -> bool:
+            if _glob_matches(path_str, pattern):
+                return True
+            if case_insensitive and _glob_matches(path_str.lower(), pattern.lower()):
+                return True
+            return False
+
         for cand in candidates:
+            if cand.startswith("../"):
+                return _deny(
+                    adapter,
+                    f"[role-guard:{role_name}] Blocked write to '{cand}' (escapes repository root).",
+                    phase=phase,
+                )
             for dpat in deny_globs:
-                if _glob_matches(cand, dpat):
+                if _role_glob_match(cand, dpat):
                     return _deny(
                         adapter,
                         f"[role-guard:{role_name}] Blocked write to '{cand}' (matched deny_write '{dpat}').",
                         phase=phase,
                     )
-            if allow_globs and not any(_glob_matches(cand, apat) for apat in allow_globs):
+            if allow_globs and not any(_role_glob_match(cand, apat) for apat in allow_globs):
                 return _deny(
                     adapter,
                     f"[role-guard:{role_name}] Blocked write to '{cand}' (outside allow_write scope).",
@@ -1778,11 +1991,11 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
         return _allow(adapter, phase=phase)
 
     if builtin == "builtin:context-inject":
-        target_path = _extract_target_path(tool_input, payload, cwd)
+        target_path = _extract_target_path(tool_input, payload, cwd, repo_root=repo_root)
         if phase == "pre_write" and not target_path:
             return _deny(adapter, "Missing file path in pre_write payload for context-inject (fail-closed).", phase=phase)
-        if target_path:
-            paths, matched = resolve_context_invariants(cwd, paths=[target_path])
+        if target_path and not target_path.startswith("../"):
+            paths, matched = resolve_context_invariants(repo_root, paths=[target_path])
             if matched:
                 md = format_context_markdown(paths, matched)
                 return _allow(adapter, extra_context=md, phase=phase)

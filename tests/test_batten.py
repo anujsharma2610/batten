@@ -3127,6 +3127,156 @@ class TestBattenV6(unittest.TestCase):
             self.assertEqual(len(lease_tools), 1)
             self.assertTrue(lease_tools[0]["description"].startswith("[DEPRECATED in v1.5.0] "))
 
+    def test_v15_red_team_b1_to_b6_regressions(self):
+        from batten import doctor
+
+        # B1: git config/env exec vectors (include.path, GIT_CONFIG_GLOBAL, ext::, gpg.program, export, git config set) + less -R allowlist
+        for cmd in (
+            "git -c include.path=/tmp/evil.cfg status",
+            "git -c includeIf.gitdir:/.path=/tmp/evil.cfg status",
+            "GIT_CONFIG_GLOBAL=/tmp/evil.cfg git status",
+            "GIT_CONFIG_SYSTEM=/tmp/evil.cfg git status",
+            "GIT_EXEC_PATH=/tmp/bin git status",
+            "git --exec-path=/tmp/bin status",
+            "git -c protocol.ext.allow=always fetch 'ext::sh -c id'",
+            "git fetch 'ext::sh -c id'",
+            "git -c gpg.program=/tmp/x commit -S -m x",
+            "export GIT_SSH_COMMAND='id'; git fetch",
+            "git config set core.hooksPath /tmp/h",
+            "git config add core.hooksPath /tmp/h",
+            "git -c core.gitProxy=/tmp/p fetch",
+            "git -c merge.custom.driver=/tmp/m merge",
+        ):
+            self.assertIsNotNone(hooks._check_shell_command(cmd), f"B1 should block: {cmd}")
+        for ok_cmd in (
+            "GIT_PAGER='less -R' git log",
+            "git -c core.pager='less -FRX' log",
+            "git config get core.hooksPath",
+        ):
+            self.assertIsNone(hooks._check_shell_command(ok_cmd), f"B1 should allow: {ok_cmd}")
+
+        # Preset bypasses & commit -m '-a fix typo' false-positive fix
+        sc_cfg = {"presets": ["shared-checkout", "ios-simulator", "local-db"], "deny": [{"id": "no-db", "script": "db:dev:reset", "reason": "no"}]}
+        for cmd in (
+            "npm run --silent db:dev:reset",
+            "npm rum db:dev:reset",
+            "yarn workspace api db:dev:reset",
+            "docker compose -f docker-compose.yml down -v",
+            "docker-compose -f x.yml down -v",
+            "lsof -ti:8081 | xargs kill -9",
+            "xcrun --sdk iphonesimulator simctl erase 1234-UDID",
+            "pkill node",
+            "pkill -f expo",
+            "git commit --amen -m hi",
+            "git add --al",
+            "git pull --rebase",
+            "git branch -f main HEAD~1",
+            "git update-ref HEAD HEAD~1",
+        ):
+            self.assertIsNotNone(hooks._check_shell_command(cmd, sc_cfg), f"Preset should block: {cmd}")
+        self.assertIsNone(
+            hooks._check_shell_command("git commit --only a.ts -m '-a fix typo'", sc_cfg),
+            "git commit -m '-a fix typo' must not false-positive",
+        )
+
+        # B2 & B3: Codex apply_patch via tool_input.command (allowed -> 0, disallowed -> 2 with role-guard),
+        # path traversal (..), symlink escape, case-variant on case-insensitive FS, and subdirectory cwd root lookup
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.email", "qa@agents.test"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.name", "QA"], cwd=td, check=True)
+            (r / ".batten").mkdir()
+            (r / "docs" / "agents").mkdir(parents=True)
+            (r / "src" / "server").mkdir(parents=True)
+            (r / "sub").mkdir()
+            (r / "docs" / "agents" / "qa.md").write_text("# QA\n", encoding="utf-8")
+            (r / "src" / "server" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (r / "docs" / "agents" / "link").symlink_to(r / "src" / "server")
+            (r / ".batten" / "config.json").write_text(
+                json.dumps({
+                    "shell_guard": {"presets": ["shared-checkout"], "deny": []},
+                    "roles": {
+                        "qa": {
+                            "authors": ["qa@agents.test"],
+                            "allow_write": ["docs/agents/**"],
+                            "deny_write": ["src/server/**"],
+                        }
+                    },
+                    "risk_tier_overrides": {"critical": ["src/server/"], "high": ["docs/agents/"]},
+                }),
+                encoding="utf-8",
+            )
+
+            # B2: Allowed Codex apply_patch in tool_input.command passes secret-guard AND role-guard (exit 0!)
+            ok_patch = "*** Begin Patch\n*** Update File: docs/agents/qa.md\n@@\n-# QA\n+# QA updated\n*** End Patch\n"
+            rc_sg, _, err_sg = hooks.dispatch_hook(
+                "codex", "pre_write", ["builtin:secret-guard"],
+                json.dumps({"tool_name": "apply_patch", "tool_input": {"command": ok_patch}}), r,
+            )
+            self.assertEqual(rc_sg, 0, err_sg)
+            rc_rg_ok, _, err_rg_ok = hooks.dispatch_hook(
+                "codex", "pre_write", ["builtin:role-guard", "--role", "qa"],
+                json.dumps({"tool_name": "apply_patch", "tool_input": {"command": ok_patch}}), r,
+            )
+            self.assertEqual(rc_rg_ok, 0, err_rg_ok)
+
+            # B3: Traversal (..), symlink escape, and case variant all blocked
+            for bad_path in (
+                "docs/agents/../../src/server/app.ts",
+                "docs/agents/link/app.ts",
+                "docs/agents/../../../etc/passwd",
+            ):
+                rc_bad, _, err_bad = hooks.dispatch_hook(
+                    "claude", "pre_write", ["builtin:role-guard", "--role", "qa"],
+                    json.dumps({"tool_name": "Edit", "tool_input": {"file_path": bad_path}}), r,
+                )
+                self.assertEqual(rc_bad, 2, f"B3 should block {bad_path}: {err_bad}")
+                self.assertIn("[role-guard:qa]", err_bad)
+
+            if hooks._is_case_insensitive_fs(r):
+                rc_case, _, _ = hooks.dispatch_hook(
+                    "claude", "pre_write", ["builtin:role-guard", "--role", "qa"],
+                    json.dumps({"tool_name": "Edit", "tool_input": {"file_path": "src/Server/app.ts"}}), r,
+                )
+                self.assertEqual(rc_case, 2)
+
+            # Subdirectory invocation still enforces presets AND role-guard
+            rc_sub_sh, _, _ = hooks.dispatch_hook(
+                "claude", "pre_shell", ["builtin:shell-guard"],
+                json.dumps({"tool_input": {"command": "git stash"}}), r / "sub",
+            )
+            self.assertEqual(rc_sub_sh, 2)
+            rc_sub_rg, _, _ = hooks.dispatch_hook(
+                "claude", "pre_write", ["builtin:role-guard", "--role", "qa"],
+                json.dumps({"tool_name": "Edit", "tool_input": {"file_path": "../src/server/app.ts"}}), r / "sub",
+            )
+            self.assertEqual(rc_sub_rg, 2)
+
+            # B6: doctor validates prefix-style risk_tier_overrides (src/server/) with 0 warnings
+            doc = doctor.run_doctor(r)
+            rto = [c for c in doc["checks"] if c["name"] == "risk_tier_overrides"][0]
+            self.assertEqual(rto["status"], "ok", rto)
+
+            # B4 & B5: diff-time roles catches git mv (rename) AND workflow/hook edits trigger verifier-modified
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=td, check=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+
+            subprocess.run(["git", "mv", "src/server/app.ts", "docs/agents/moved.ts"], cwd=td, check=True)
+            (r / ".github" / "workflows").mkdir(parents=True)
+            (r / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "mv and workflow"], cwd=td, check=True)
+
+            res = verify.run_check_suite(r, diff_ref=base_sha, verify_invariants=False)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("src/server/app.ts" in e for e in res["errors"]), res["errors"])
+            self.assertTrue(
+                any(m["path"] == ".github/workflows/ci.yml" and m["kind"] == "workflow_or_hooks" for m in res["verifier_modifications"]),
+                res["verifier_modifications"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

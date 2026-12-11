@@ -243,7 +243,7 @@ def _load_base_batten_config(root: Path, base_ref: str) -> dict[str, Any]:
 
 
 _TSCONFIG_NAME_RE = re.compile(r"^tsconfig(?:\..+)?\.json$", re.IGNORECASE)
-_JEST_CONFIG_NAME_RE = re.compile(r"^jest\.config\.[a-z0-9]+$", re.IGNORECASE)
+_JEST_CONFIG_NAME_RE = re.compile(r"^(?:jest|vitest)\.config(?:\.[^/]+)*\.[a-z0-9]+$", re.IGNORECASE)
 _COVERAGE_METRIC_RE = re.compile(r'["\']?(branches|functions|lines|statements)["\']?\s*:\s*([0-9]+(?:\.[0-9]+)?)')
 
 
@@ -255,7 +255,7 @@ def check_tests_not_weakened(
     ignored_files_out: list[str] | None = None,
     warnings_out: list[str] | None = None,
 ) -> list[str]:
-    """Scan git diff against base_ref (or base_ref..head_ref) for test-weakening anti-patterns (JS/TS/Jest/Python)."""
+    """Scan git diff against base_ref (or base_ref..head_ref) for test-weakening anti-patterns (JS/TS/Jest/Vitest/Python)."""
     diff_cmd = (
         ["git", "diff", "--relative", "--unified=0", base_ref, head_ref]
         if head_ref
@@ -278,17 +278,25 @@ def check_tests_not_weakened(
     removed_asserts = 0
     cov_removed: dict[tuple[str, str], list[float]] = {}
     cov_added: dict[tuple[str, str], list[float]] = {}
+    strict_true_removed: set[str] = set()
+    strict_true_added: set[str] = set()
 
-    js_ts_patterns = [
-        (re.compile(r"\.(skip|only)\s*\("), "test .skip/.only added"),
+    js_ts_all_patterns = [
+        (re.compile(r"\.(skip|only)(?:\.each)?\s*\("), "test .skip/.only added"),
         (re.compile(r"\bx(it|describe|test)\s*\("), "disabled xit/xdescribe/xtest added"),
-        (re.compile(r"(@ts-ignore|@ts-nocheck|@ts-expect-error|eslint-disable(?:-next-line|-line)?)"), "typecheck/lint suppression added"),
+        (re.compile(r"(@ts-ignore|@ts-nocheck)"), "typecheck suppression added"),
         (re.compile(r"--passWithNoTests\b"), "Jest --passWithNoTests flag added"),
+    ]
+    js_ts_test_only_patterns = [
+        (re.compile(r"(@ts-expect-error|eslint-disable(?:-next-line|-line)?)"), "typecheck/lint suppression added in test"),
     ]
     py_error_patterns = [
         (re.compile(r"^\s*@pytest\.mark\.(skip|xfail)\b"), "pytest skip/xfail added"),
+        (re.compile(r"\bpytestmark\s*=.*pytest\.mark\.(?:skip|xfail)\b"), "pytestmark skip/xfail added"),
         (re.compile(r"\bpytest\.skip\s*\("), "pytest.skip() call added"),
         (re.compile(r"^\s*@unittest\.skip(?:Unless)?\b"), "unittest skip decorator added"),
+        (re.compile(r"\bself\.skipTest\s*\("), "unittest self.skipTest() added"),
+        (re.compile(r"\braise\s+(?:unittest\.)?SkipTest\b"), "unittest SkipTest raised"),
     ]
     py_warn_patterns = [
         (re.compile(r"^\s*@pytest\.mark\.skipif\b"), "pytest.mark.skipif added (verify platform guard)"),
@@ -297,6 +305,7 @@ def check_tests_not_weakened(
     tsconfig_patterns = [
         (re.compile(r'"strict"\s*:\s*false\b'), "tsconfig strictness regression (strict: false)"),
         (re.compile(r'"noImplicitAny"\s*:\s*false\b'), "tsconfig strictness regression (noImplicitAny: false)"),
+        (re.compile(r'"strictNullChecks"\s*:\s*false\b'), "tsconfig strictness regression (strictNullChecks: false)"),
         (re.compile(r'"skipLibCheck"\s*:\s*true\b'), "tsconfig strictness regression (skipLibCheck: true)"),
     ]
     assert_re = re.compile(
@@ -322,6 +331,7 @@ def check_tests_not_weakened(
         suffix = Path(current_file).suffix.lower() if current_file else ""
         is_tsconfig = bool(_TSCONFIG_NAME_RE.match(fname))
         is_jest_or_pkg = fname.lower() == "package.json" or bool(_JEST_CONFIG_NAME_RE.match(fname))
+        is_workflow = current_file.startswith(".github/workflows/") and suffix in {".yml", ".yaml"}
         is_doc_file = suffix in _NON_CODE_DOC_EXTS
         is_test_file = _is_test_file(current_file)
 
@@ -331,18 +341,25 @@ def check_tests_not_weakened(
                 for pat, msg in tsconfig_patterns:
                     if pat.search(content):
                         errors.append(f"{current_file}: {msg} -> {content.strip()}")
-            if is_jest_or_pkg:
+                if re.search(r'"strict"\s*:\s*true\b', content):
+                    strict_true_added.add(current_file)
+            if is_jest_or_pkg or is_workflow:
                 if re.search(r"--passWithNoTests\b", content):
                     errors.append(f"{current_file}: Jest --passWithNoTests flag added -> {content.strip()}")
+            if is_jest_or_pkg:
                 if re.search(r'["\']?testPathIgnorePatterns["\']?\s*:', content):
                     errors.append(f"{current_file}: Jest testPathIgnorePatterns modified/added -> {content.strip()}")
                 for m in _COVERAGE_METRIC_RE.finditer(content):
                     cov_added.setdefault((current_file, m.group(1)), []).append(float(m.group(2)))
             if not is_doc_file:
                 if suffix in _JS_TS_EXTS:
-                    for pat, msg in js_ts_patterns:
+                    for pat, msg in js_ts_all_patterns:
                         if pat.search(content):
                             errors.append(f"{current_file}: {msg} -> {content.strip()}")
+                    if is_test_file:
+                        for pat, msg in js_ts_test_only_patterns:
+                            if pat.search(content):
+                                errors.append(f"{current_file}: {msg} -> {content.strip()}")
                 elif suffix == ".py":
                     for pat, msg in py_error_patterns:
                         if pat.search(content):
@@ -355,15 +372,25 @@ def check_tests_not_weakened(
                 added_asserts += 1
         elif line.startswith("-") and not line.startswith("---"):
             content = line[1:]
+            if is_tsconfig and re.search(r'"strict"\s*:\s*true\b', content):
+                strict_true_removed.add(current_file)
             if is_jest_or_pkg:
                 for m in _COVERAGE_METRIC_RE.finditer(content):
                     cov_removed.setdefault((current_file, m.group(1)), []).append(float(m.group(2)))
             if is_test_file and assert_re.search(content):
                 removed_asserts += 1
 
+    for fpath in sorted(strict_true_removed - strict_true_added):
+        if not any(fpath in e and "strict" in e for e in errors):
+            errors.append(f"{fpath}: tsconfig strictness regression (\"strict\": true removed)")
+
     for (fpath, metric), old_vals in cov_removed.items():
         new_vals = cov_added.get((fpath, metric), [])
-        if old_vals and new_vals and min(new_vals) < max(old_vals):
+        if old_vals and not new_vals:
+            errors.append(
+                f"{fpath}: Jest coverageThreshold '{metric}' removed (was {max(old_vals):g})"
+            )
+        elif old_vals and new_vals and min(new_vals) < max(old_vals):
             errors.append(
                 f"{fpath}: Jest coverageThreshold '{metric}' reduced ({max(old_vals):g} -> {min(new_vals):g})"
             )
@@ -393,9 +420,10 @@ def check_role_write_authority(
             "-c",
             "core.quotepath=false",
             "log",
-            "--no-merges",
+            "--diff-merges=first-parent",
+            "--no-renames",
             "--format=__BATTEN_COMMIT__\t%ae\t%an",
-            "--name-only",
+            "--name-status",
             f"{base_ref}..{head_ref}",
         ],
         cwd=root,
@@ -434,31 +462,39 @@ def check_role_write_authority(
             continue
         if not matched_roles:
             continue
-        rel_path = line.replace("\\", "/")
-        while rel_path.startswith("./"):
-            rel_path = rel_path[2:]
-        for rname, rcfg in matched_roles:
-            deny_globs = [g for g in rcfg.get("deny_write", []) if isinstance(g, str)]
-            allow_globs = [g for g in rcfg.get("allow_write", []) if isinstance(g, str)]
-            for dpat in deny_globs:
-                if _glob_matches(rel_path, dpat):
-                    msg = (
-                        f"{rel_path}: role '{rname}' (author {current_email or current_name}) "
-                        f"is not allowed to modify this file (matched deny_write '{dpat}')"
-                    )
-                    if msg not in seen_errors:
-                        seen_errors.add(msg)
-                        errors.append(msg)
-                    break
-            else:
-                if allow_globs and not any(_glob_matches(rel_path, apat) for apat in allow_globs):
-                    msg = (
-                        f"{rel_path}: role '{rname}' (author {current_email or current_name}) "
-                        f"is not allowed to modify this file (outside allow_write scope)"
-                    )
-                    if msg not in seen_errors:
-                        seen_errors.add(msg)
-                        errors.append(msg)
+        status_parts = line.split("\t")
+        if len(status_parts) >= 2 and status_parts[0][:1] in {"A", "M", "D", "T", "U", "X", "B", "R", "C"}:
+            touched_paths = status_parts[1:]
+        else:
+            touched_paths = [line]
+        for raw_path in touched_paths:
+            rel_path = raw_path.replace("\\", "/")
+            while rel_path.startswith("./"):
+                rel_path = rel_path[2:]
+            if not rel_path:
+                continue
+            for rname, rcfg in matched_roles:
+                deny_globs = [g for g in rcfg.get("deny_write", []) if isinstance(g, str)]
+                allow_globs = [g for g in rcfg.get("allow_write", []) if isinstance(g, str)]
+                for dpat in deny_globs:
+                    if _glob_matches(rel_path, dpat):
+                        msg = (
+                            f"{rel_path}: role '{rname}' (author {current_email or current_name}) "
+                            f"is not allowed to modify this file (matched deny_write '{dpat}')"
+                        )
+                        if msg not in seen_errors:
+                            seen_errors.add(msg)
+                            errors.append(msg)
+                        break
+                else:
+                    if allow_globs and not any(_glob_matches(rel_path, apat) for apat in allow_globs):
+                        msg = (
+                            f"{rel_path}: role '{rname}' (author {current_email or current_name}) "
+                            f"is not allowed to modify this file (outside allow_write scope)"
+                        )
+                        if msg not in seen_errors:
+                            seen_errors.add(msg)
+                            errors.append(msg)
     return errors
 
 

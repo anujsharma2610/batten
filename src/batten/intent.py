@@ -953,9 +953,23 @@ def detect_verifier_modifications(
             seen.add(key)
             mods.append({"invariant_id": inv_id, "path": path, "kind": kind})
 
+    _PROTECTED_HOOK_FILES = {
+        "hooks.yaml",
+        ".claude/settings.json",
+        ".codex/hooks.json",
+        ".gemini/settings.json",
+        ".cursor/hooks.json",
+        ".github/hooks/batten.json",
+        ".windsurf/hooks.json",
+        ".kiro/hooks/batten.json",
+        "lefthook.yml",
+    }
+
     for rel in sorted(set(changed)):
         if rel == ".batten/config.json":
             _add("", rel, "batten_config")
+        if rel in _PROTECTED_HOOK_FILES or rel.startswith(".github/workflows/"):
+            _add("", rel, "workflow_or_hooks")
         matched_contract = False
         for inv in invariants.values():
             if rel == _strip_dot_slash(inv["file"]):

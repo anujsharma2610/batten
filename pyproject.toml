@@ -9,7 +9,7 @@ description = "Zero-dependency CLI for agent skill policies, executable repo inv
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.9"
 authors = [
   { name = "Anuj Sharma" },
 ]
