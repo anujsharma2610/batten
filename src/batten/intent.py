@@ -955,6 +955,9 @@ def detect_verifier_modifications(
 
     _PROTECTED_HOOK_FILES = {
         "hooks.yaml",
+        "action.yml",
+        "bin/batten",
+        "dist/batten",
         ".claude/settings.json",
         ".codex/hooks.json",
         ".gemini/settings.json",
@@ -968,7 +971,11 @@ def detect_verifier_modifications(
     for rel in sorted(set(changed)):
         if rel == ".batten/config.json":
             _add("", rel, "batten_config")
-        if rel in _PROTECTED_HOOK_FILES or rel.startswith(".github/workflows/"):
+        if (
+            rel in _PROTECTED_HOOK_FILES
+            or rel.startswith(".github/workflows/")
+            or rel.startswith(".github/actions/")
+        ):
             _add("", rel, "workflow_or_hooks")
         matched_contract = False
         for inv in invariants.values():

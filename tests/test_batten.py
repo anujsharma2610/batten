@@ -3142,6 +3142,16 @@ class TestBattenV6(unittest.TestCase):
             "git fetch 'ext::sh -c id'",
             "git -c gpg.program=/tmp/x commit -S -m x",
             "export GIT_SSH_COMMAND='id'; git fetch",
+            "GIT_SSH_COMMAND='id'; export GIT_SSH_COMMAND; git fetch",
+            "declare -x GIT_SSH_COMMAND='id'; git fetch",
+            "typeset -x GIT_SSH_COMMAND='id'; git fetch",
+            "set -a; GIT_SSH_COMMAND='id'; git fetch",
+            "set -o allexport; GIT_SSH_COMMAND='id'; git fetch",
+            "printf '[core]\\nfsmonitor=/tmp/evil\\n' >> .git/config",
+            "echo '[core]' > .git/config",
+            "tee -a .git/config",
+            "cp /tmp/evil .git/hooks/pre-commit",
+            "mv /tmp/evil .git/config",
             "git config set core.hooksPath /tmp/h",
             "git config add core.hooksPath /tmp/h",
             "git -c core.gitProxy=/tmp/p fetch",
@@ -3155,7 +3165,7 @@ class TestBattenV6(unittest.TestCase):
         ):
             self.assertIsNone(hooks._check_shell_command(ok_cmd), f"B1 should allow: {ok_cmd}")
 
-        # Preset bypasses & commit -m '-a fix typo' false-positive fix
+        # Preset bypasses & commit -m '-a fix typo', git clean -fdn, pkill -f nodemon false-positive fixes
         sc_cfg = {"presets": ["shared-checkout", "ios-simulator", "local-db"], "deny": [{"id": "no-db", "script": "db:dev:reset", "reason": "no"}]}
         for cmd in (
             "npm run --silent db:dev:reset",
@@ -3174,10 +3184,15 @@ class TestBattenV6(unittest.TestCase):
             "git update-ref HEAD HEAD~1",
         ):
             self.assertIsNotNone(hooks._check_shell_command(cmd, sc_cfg), f"Preset should block: {cmd}")
-        self.assertIsNone(
-            hooks._check_shell_command("git commit --only a.ts -m '-a fix typo'", sc_cfg),
-            "git commit -m '-a fix typo' must not false-positive",
-        )
+        for ok_preset_cmd in (
+            "git commit --only a.ts -m '-a fix typo'",
+            "git clean -fdn",
+            "pkill -f nodemon",
+        ):
+            self.assertIsNone(
+                hooks._check_shell_command(ok_preset_cmd, sc_cfg),
+                f"Preset must not false-positive on: {ok_preset_cmd}",
+            )
 
         # B2 & B3: Codex apply_patch via tool_input.command (allowed -> 0, disallowed -> 2 with role-guard),
         # path traversal (..), symlink escape, case-variant on case-insensitive FS, and subdirectory cwd root lookup
@@ -3276,6 +3291,51 @@ class TestBattenV6(unittest.TestCase):
                 any(m["path"] == ".github/workflows/ci.yml" and m["kind"] == "workflow_or_hooks" for m in res["verifier_modifications"]),
                 res["verifier_modifications"],
             )
+
+            # B4 Pass 2: clean merge by QA agent of human branch MUST pass; evil merge sneaking src/server edit MUST fail
+            subprocess.run(["git", "reset", "--hard", "-q", base_sha], cwd=td, check=True)
+            main_br = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+            subprocess.run(["git", "checkout", "-q", "-b", "human-branch"], cwd=td, check=True)
+            (r / "src" / "server" / "app.ts").write_text("export const x = 2;\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(
+                ["git", "-c", "user.email=human@example.com", "-c", "user.name=Human", "commit", "-q", "-m", "human server edit"],
+                cwd=td, check=True,
+            )
+            subprocess.run(["git", "checkout", "-q", main_br], cwd=td, check=True)
+            (r / "docs" / "agents" / "qa.md").write_text("# QA\n- clean\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "qa doc edit"], cwd=td, check=True)
+            subprocess.run(["git", "merge", "--no-ff", "-q", "-m", "clean merge", "human-branch"], cwd=td, check=True)
+            clean_res = verify.run_check_suite(r, diff_ref=base_sha, verify_invariants=False)
+            self.assertTrue(clean_res["ok"], f"Clean merge must pass: {clean_res['errors']}")
+
+            # Evil merge: QA agent sneaks an extra edit to src/server/app.ts inside a merge commit
+            subprocess.run(["git", "reset", "--hard", "-q", "HEAD~1"], cwd=td, check=True)
+            subprocess.run(["git", "merge", "--no-ff", "--no-commit", "-q", "human-branch"], cwd=td, check=True)
+            (r / "src" / "server" / "app.ts").write_text("export const x = 999;\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/server/app.ts"], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "evil merge"], cwd=td, check=True)
+            evil_res = verify.run_check_suite(r, diff_ref=base_sha, verify_invariants=False)
+            self.assertFalse(evil_res["ok"], "Evil merge must fail role check")
+            self.assertTrue(any("src/server/app.ts" in e for e in evil_res["errors"]), evil_res["errors"])
+
+            # B5 bonus + vitest.config.ts passWithNoTests: true
+            subprocess.run(["git", "reset", "--hard", "-q", base_sha], cwd=td, check=True)
+            (r / ".github" / "actions" / "setup").mkdir(parents=True)
+            (r / ".github" / "actions" / "setup" / "action.yml").write_text("name: Setup\n", encoding="utf-8")
+            (r / "vitest.config.ts").write_text("export default { test: { passWithNoTests: true } };\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(
+                ["git", "-c", "user.email=human@example.com", "-c", "user.name=Human", "commit", "-q", "-m", "action and vitest"],
+                cwd=td, check=True,
+            )
+            bonus_res = verify.run_check_suite(r, diff_ref=base_sha, verify_invariants=False)
+            self.assertTrue(
+                any(m["path"] == ".github/actions/setup/action.yml" and m["kind"] == "workflow_or_hooks" for m in bonus_res["verifier_modifications"]),
+                bonus_res["verifier_modifications"],
+            )
+            self.assertTrue(any("passWithNoTests" in e for e in bonus_res["errors"]), bonus_res["errors"])
 
 
 if __name__ == "__main__":

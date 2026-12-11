@@ -349,6 +349,8 @@ def check_tests_not_weakened(
             if is_jest_or_pkg:
                 if re.search(r'["\']?testPathIgnorePatterns["\']?\s*:', content):
                     errors.append(f"{current_file}: Jest testPathIgnorePatterns modified/added -> {content.strip()}")
+                if re.search(r'["\']?passWithNoTests["\']?\s*:\s*true\b', content):
+                    errors.append(f"{current_file}: test config passWithNoTests: true added -> {content.strip()}")
                 for m in _COVERAGE_METRIC_RE.finditer(content):
                     cov_added.setdefault((current_file, m.group(1)), []).append(float(m.group(2)))
             if not is_doc_file:
@@ -414,22 +416,27 @@ def check_role_write_authority(
     """Verify commits in base_ref..head_ref respect role allow_write/deny_write rules based on commit author."""
     if not roles:
         return []
-    proc = subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.quotepath=false",
-            "log",
-            "--diff-merges=first-parent",
-            "--no-renames",
-            "--format=__BATTEN_COMMIT__\t%ae\t%an",
-            "--name-status",
-            f"{base_ref}..{head_ref}",
-        ],
-        cwd=root,
-        capture_output=True,
-        text=True,
-    )
+    def _run_role_log(diff_merges_mode: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "log",
+                f"--diff-merges={diff_merges_mode}",
+                "--no-renames",
+                "--format=__BATTEN_COMMIT__\t%ae\t%an",
+                "--name-status",
+                f"{base_ref}..{head_ref}",
+            ],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+
+    proc = _run_role_log("remerge")
+    if proc.returncode != 0 and "remerge" in (proc.stderr or "").lower():
+        proc = _run_role_log("first-parent")
     if proc.returncode != 0:
         return [f"role-write-authority: git log {base_ref}..{head_ref} failed ({proc.stderr.strip()})"]
 

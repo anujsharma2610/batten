@@ -333,6 +333,93 @@ _PRESET_EXTRA_HEADS: dict[str, set[str]] = {
 _PKG_RUNNER_VALUE_FLAGS = {"--cwd", "-C", "--prefix", "--filter", "-F", "--dir", "--workspace", "-w"}
 
 
+def _is_git_internal_write_target(raw_path: str) -> bool:
+    p = raw_path.strip().strip("\"'").replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    if not p:
+        return False
+    low = p.lower()
+    if low in {".git/config", ".git/hooks", ".git/info"}:
+        return True
+    if low.startswith((".git/hooks/", ".git/info/")):
+        return True
+    if low.endswith(("/.git/config", "/.git/hooks", "/.git/info")):
+        return True
+    if "/.git/hooks/" in low or "/.git/info/" in low:
+        return True
+    return False
+
+
+def _check_git_internal_redirects(seg: str) -> str | None:
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single and not in_double and ch == ">":
+            j = i + 1
+            if j < n and seg[j] in (">", "|"):
+                j += 1
+            if j < n and seg[j] == "&":
+                i = j + 1
+                continue
+            while j < n and seg[j] in (" ", "\t"):
+                j += 1
+            w_buf: list[str] = []
+            w_s = False
+            w_d = False
+            w_esc = False
+            while j < n:
+                c2 = seg[j]
+                if w_esc:
+                    w_buf.append(c2)
+                    w_esc = False
+                    j += 1
+                    continue
+                if c2 == "\\" and not w_s:
+                    w_esc = True
+                    j += 1
+                    continue
+                if c2 == "'" and not w_d:
+                    w_s = not w_s
+                    j += 1
+                    continue
+                if c2 == '"' and not w_s:
+                    w_d = not w_d
+                    j += 1
+                    continue
+                if not w_s and not w_d and c2 in " \t\r\n;<>&|()":
+                    break
+                w_buf.append(c2)
+                j += 1
+            target = "".join(w_buf)
+            if target and _is_git_internal_write_target(target):
+                return f"Blocked shell redirection targeting Git internal metadata ('{target}')"
+            i = j
+            continue
+        i += 1
+    return None
+
+
 def _is_benign_pager_or_editor(val: str) -> bool:
     v = val.strip()
     if not v:
@@ -684,7 +771,7 @@ def _check_shell_guard_presets(
             if "--" not in subargs:
                 return "[shared-checkout] Blocked 'git reset' without '-- <paths>' in shared checkout."
         elif subcmd == "clean":
-            if flags & {"-f", "--force"}:
+            if (flags & {"-f", "--force"}) and not (flags & {"-n", "--dry-run"}):
                 return "[shared-checkout] Blocked 'git clean -f' in shared checkout."
         elif subcmd == "branch":
             if flags & {"-f", "--force"}:
@@ -713,7 +800,7 @@ def _check_shell_guard_presets(
                 return "[ios-simulator] Blocked 'killall Simulator/node' (kills shared simulator or Metro server)."
         if head == "pkill":
             low_args = " ".join(args).lower()
-            if any(tok in low_args for tok in ("metro", "expo", "node")):
+            if re.search(r"\b(?:metro|expo|node)\b", low_args):
                 return "[ios-simulator] Blocked 'pkill' targeting Metro/Expo/node."
         if head == "kill":
             if re.search(r"(?:^|[:\s])8081\b", raw_seg):
@@ -871,10 +958,10 @@ def _check_tokens_dangerous(
                 return reason
         return None
 
-    if head == "export":
+    if head in {"export", "declare", "typeset", "local", "readonly"}:
         exported: dict[str, str] = {}
         for a in args:
-            if a.startswith("-"):
+            if a.startswith("-") or a.startswith("+"):
                 continue
             if "=" in a:
                 ek, _, ev = a.partition("=")
@@ -883,6 +970,33 @@ def _check_tokens_dangerous(
         if exp_reason:
             return exp_reason
         return None
+
+    if head == "set":
+        si = 0
+        while si < len(args):
+            sa = args[si]
+            if sa == "--":
+                break
+            if sa == "-o" and si + 1 < len(args) and args[si + 1].lower() == "allexport":
+                return "Blocked 'set -o allexport' (exports shell variables to child git processes)"
+            if sa.lower() == "-oallexport":
+                return "Blocked 'set -o allexport' (exports shell variables to child git processes)"
+            if sa.startswith("-") and not sa.startswith("--") and "a" in sa[1:]:
+                return "Blocked 'set -a' (exports shell variables to child git processes)"
+            si += 1
+        return None
+
+    if head in {"tee", "cp", "mv", "install", "ln"}:
+        for a in args:
+            if a == "--" or a.startswith("-"):
+                continue
+            if _is_git_internal_write_target(a):
+                return f"Blocked '{head}' targeting Git internal metadata ('{a}')"
+
+    if head == "dd":
+        for a in args:
+            if a.startswith("of=") and _is_git_internal_write_target(a[3:]):
+                return f"Blocked 'dd' targeting Git internal metadata ('{a[3:]}')"
 
     if head == "git":
         env_reason = _check_git_env_vars(env_map)
@@ -1094,6 +1208,10 @@ def _check_shell_ast(
         if not seg:
             continue
 
+        redir_reason = _check_git_internal_redirects(seg)
+        if redir_reason:
+            return redir_reason
+
         raw_tokens = _tokenize_segment(seg)
         tokens, extras, env_vars = _unwrap_cmd_prefix_full(raw_tokens)
         for ex in extras:
@@ -1101,6 +1219,9 @@ def _check_shell_ast(
             if reason:
                 return reason
         if not tokens:
+            env_reason = _check_git_env_vars(env_vars)
+            if env_reason:
+                return env_reason
             parsed_stages.append(([], op))
             continue
 
