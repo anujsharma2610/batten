@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,74 @@ def _validate_risk_tier_override_patterns(root: Path, overrides: dict[str, list[
             if repo_files and not any(_path_matches_risk_pattern(f, pat) for f in repo_files):
                 warnings.append(f"risk_tier_overrides.{tier} pattern '{pat}' matches 0 repository files")
     return errors, warnings
+
+
+_BATTEN_ACTION_USES_RE = re.compile(r"""^\s*-?\s*uses:\s*['"]?([A-Za-z0-9_.-]+/batten)@([^'"\s#]+)""")
+_SHA_REF_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _inspect_ci_gate(root: Path, cfg: dict[str, Any]) -> tuple[str, str]:
+    """Advisory: is `batten check --diff` wired into CI, SHA-pinned, and strict about verifier edits?"""
+    wf_dir = root / ".github" / "workflows"
+    wf_files = (
+        sorted(f for f in wf_dir.rglob("*") if f.is_file() and f.suffix.lower() in {".yml", ".yaml"})
+        if wf_dir.is_dir()
+        else []
+    )
+    runs_diff_gate = False
+    unpinned: list[str] = []
+    for wf in wf_files:
+        try:
+            text = wf.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        rel = wf.relative_to(root).as_posix()
+        if re.search(r"batten\s+check\b[^\n]*--diff", text) or "diff_base:" in text:
+            runs_diff_gate = True
+        for line in text.splitlines():
+            m = _BATTEN_ACTION_USES_RE.match(line)
+            if m:
+                runs_diff_gate = runs_diff_gate or "diff_base" in text
+                if not _SHA_REF_RE.match(m.group(2)):
+                    unpinned.append(f"{rel} ({m.group(1)}@{m.group(2)})")
+    issues: list[str] = []
+    if not runs_diff_gate:
+        issues.append("no workflow runs `batten check --diff` (the merge gate is the enforcement boundary)")
+    if unpinned:
+        issues.append("pin the Batten action to a full commit SHA instead of a mutable ref: " + ", ".join(sorted(set(unpinned))))
+    if cfg.get("fail_on_verifier_modified") is not True:
+        issues.append("`fail_on_verifier_modified` is off, so verifier/workflow edits only warn")
+    if issues:
+        return "warn", "; ".join(issues)
+    return "ok", "diff gate wired, SHA-pinned, strict on verifier edits (also make it a required status check)"
+
+
+def _inspect_sandbox(root: Path, hooks_text: str) -> tuple[str, str] | None:
+    """Advisory: shell-guard is a guardrail, so recommend a harness sandbox when it is configured."""
+    if "builtin:shell-guard" not in hooks_text:
+        return None
+    found: list[str] = []
+    claude = root / ".claude" / "settings.json"
+    try:
+        data = json.loads(claude.read_text(encoding="utf-8")) if claude.is_file() else {}
+        sb = data.get("sandbox") if isinstance(data, dict) else None
+        if isinstance(sb, dict) and sb.get("enabled") is True:
+            found.append("claude")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    codex = root / ".codex" / "config.toml"
+    try:
+        if codex.is_file() and re.search(r'^\s*sandbox_mode\s*=\s*"(?:workspace-write|read-only)"', codex.read_text(encoding="utf-8"), re.M):
+            found.append("codex")
+    except (OSError, UnicodeDecodeError):
+        pass
+    if found:
+        return "ok", f"harness sandbox configured in repo settings ({', '.join(found)})"
+    return (
+        "warn",
+        "builtin:shell-guard is a guardrail, not a sandbox; no repo-level harness sandbox found "
+        "(enable Claude Code `sandbox.enabled` / Codex `sandbox_mode`, or run agents in a container/VM)",
+    )
 
 
 def run_doctor(root: Path, *, include_shed: bool = False) -> dict[str, Any]:
@@ -195,6 +264,17 @@ def run_doctor(root: Path, *, include_shed: bool = False) -> dict[str, Any]:
         else:
             total_pats = sum(len(v) for v in cfg["risk_tier_overrides"].values())
             add("risk_tier_overrides", "ok", f"{total_pats} pattern(s) validated")
+
+    gate_status, gate_detail = _inspect_ci_gate(root, cfg)
+    add("ci_gate", gate_status, gate_detail)
+    hooks_path = root / "hooks.yaml"
+    try:
+        hooks_text = hooks_path.read_text(encoding="utf-8") if hooks_path.is_file() else ""
+    except (OSError, UnicodeDecodeError):
+        hooks_text = ""
+    sandbox = _inspect_sandbox(root, hooks_text)
+    if sandbox is not None:
+        add("sandbox", sandbox[0], sandbox[1])
 
     rule_targets = cfg.get("rule_targets", [])
     if rule_targets:

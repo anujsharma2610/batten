@@ -37,6 +37,7 @@ ALLOWED_CONFIG_KEYS = {
     "tests_not_weakened_ignore",
     "risk_tier_overrides",
     "fail_on_verifier_modified",
+    "verifier_paths",
     "shell_guard",
     "roles",
 }
@@ -185,6 +186,7 @@ def load_batten_config(root: Path) -> tuple[dict[str, Any], list[str]]:
         "tests_not_weakened_ignore": [],
         "risk_tier_overrides": {},
         "fail_on_verifier_modified": False,
+        "verifier_paths": [],
         "shell_guard": {"presets": [], "deny": []},
         "roles": {},
     }
@@ -266,6 +268,13 @@ def load_batten_config(root: Path) -> tuple[dict[str, Any], list[str]]:
             errors.append(f".batten/config.json: 'fail_on_verifier_modified' must be a boolean (got {fvm!r})")
         else:
             config["fail_on_verifier_modified"] = fvm
+
+    if "verifier_paths" in raw:
+        vp = raw["verifier_paths"]
+        if not isinstance(vp, list) or not all(isinstance(x, str) and x.strip() for x in vp):
+            errors.append(".batten/config.json: 'verifier_paths' must be a list of non-empty glob strings")
+        else:
+            config["verifier_paths"] = list(dict.fromkeys(x.strip() for x in vp))
 
     if "shell_guard" in raw:
         config["shell_guard"] = _validate_shell_guard_config(raw["shell_guard"], errors)
@@ -1695,11 +1704,58 @@ _EXACT_UNITTEST_RUNNER = (
 )
 
 
+_LOCAL_USES_RE = re.compile(r"""^\s*-?\s*uses:\s*['"]?\./([^'"\s#@]*)""")
+
+
+def discover_local_action_dirs(root: Path) -> list[str]:
+    """Return repo-relative dirs of local actions referenced as `uses: ./<dir>` by workflows or other local actions.
+
+    Root (`uses: ./`) and `.github/` paths are excluded because they are already protected as workflow files.
+    """
+    dirs: set[str] = set()
+    scan: list[Path] = []
+    gh = root / ".github"
+    for sub in ("workflows", "actions"):
+        base = gh / sub
+        if base.is_dir() and not base.is_symlink():
+            for fp in sorted(base.rglob("*")):
+                if fp.is_file() and not fp.is_symlink() and fp.suffix.lower() in {".yml", ".yaml"}:
+                    scan.append(fp)
+    queue = list(scan)
+    visited: set[Path] = set()
+    while queue:
+        fp = queue.pop(0)
+        if fp in visited:
+            continue
+        visited.add(fp)
+        try:
+            text = fp.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in text.splitlines():
+            m = _LOCAL_USES_RE.match(line)
+            if not m:
+                continue
+            rel = _strip_dot_slash(m.group(1).replace("\\", "/")).strip("/")
+            if not rel or rel == "." or rel.startswith(".github/") or ".." in rel.split("/"):
+                continue
+            if rel not in dirs:
+                dirs.add(rel)
+                for name in ("action.yml", "action.yaml"):
+                    nested = root / rel / name
+                    if nested.is_file() and not nested.is_symlink():
+                        queue.append(nested)
+    return sorted(dirs)
+
+
 def detect_verifier_modifications(
     invariants: dict[str, dict[str, Any]],
     changeset: dict[str, Any] | None,
+    verifier_path_globs: list[str] | None = None,
+    local_action_dirs: list[str] | None = None,
 ) -> list[dict[str, str]]:
-    """Detect changes to invariant contracts, bound verify targets, or verify_deps files in a changeset."""
+    """Detect changes to invariant contracts, bound verify targets, verify_deps files, declared
+    `verifier_paths`, workflows/actions, and local actions referenced via `uses: ./<dir>` in a changeset."""
     if not changeset:
         return []
     changed = [_strip_dot_slash(p.replace("\\", "/")) for p in changeset.get("all_changed", []) if p]
@@ -1731,7 +1787,7 @@ def detect_verifier_modifications(
     }
 
     for rel in sorted(set(changed)):
-        if rel == ".batten/config.json":
+        if rel in {".batten/config.json", ".batten/audit-baseline.json"}:
             _add("", rel, "batten_config")
         if (
             rel in _PROTECTED_HOOK_FILES
@@ -1739,6 +1795,14 @@ def detect_verifier_modifications(
             or rel.startswith(".github/actions/")
         ):
             _add("", rel, "workflow_or_hooks")
+        for adir in local_action_dirs or []:
+            if rel == adir or rel.startswith(adir.rstrip("/") + "/"):
+                _add("", rel, "local_action")
+                break
+        for glob in verifier_path_globs or []:
+            if _glob_matches(rel, glob):
+                _add("", rel, "verifier_path")
+                break
         matched_contract = False
         for inv in invariants.values():
             if rel == _strip_dot_slash(inv["file"]):
@@ -5577,6 +5641,7 @@ def run_check_suite(
         diff_gate_err = norm_err
         errors.append(norm_err)
     base_cfg: dict[str, Any] = {}
+    test_changes: list[dict[str, Any]] = []
     if norm_diff is not None:
         changeset, diff_err = resolve_git_changeset(root, norm_diff)
         if diff_err:
@@ -5604,6 +5669,12 @@ def run_check_suite(
                 )
             )
             warnings.extend(tnw_warnings)
+            test_changes = summarize_test_changes(
+                root,
+                changeset["merge_base_sha"],
+                changeset["head_sha"],
+                ignore_globs=base_ignore,
+            )
             for skipped_path in skipped_by_ignore:
                 warnings.append(
                     f"{skipped_path}: tests-not-weakened skipped via base tests_not_weakened_ignore"
@@ -5643,12 +5714,22 @@ def run_check_suite(
                 )
                 errors.extend(v_errs)
 
-    verifier_modifications = detect_verifier_modifications(invariants, preloaded_changeset)
+    raw_base_vp = base_cfg.get("verifier_paths")
+    base_vp = [x.strip() for x in raw_base_vp if isinstance(x, str) and x.strip()] if isinstance(raw_base_vp, list) else []
+    # Union of base-pinned and head globs: a PR can add protection but cannot remove base protection.
+    verifier_path_globs = list(dict.fromkeys(base_vp + list(cfg.get("verifier_paths") or [])))
+    verifier_modifications = detect_verifier_modifications(
+        invariants,
+        preloaded_changeset,
+        verifier_path_globs=verifier_path_globs,
+        local_action_dirs=discover_local_action_dirs(root),
+    )
     fail_on_vm = bool(base_cfg.get("fail_on_verifier_modified") is True) or bool(cfg.get("fail_on_verifier_modified"))
     workflow_modified = any(
         m["path"].startswith(".github/workflows/")
         or m["path"].startswith(".github/actions/")
         or m["path"] in {"action.yml", "action.yaml"}
+        or m["kind"] == "local_action"
         for m in verifier_modifications
     )
     effective_ack = bool(ack_verifier_modified) and not workflow_modified
@@ -5687,6 +5768,7 @@ def run_check_suite(
         "verifiers_run": verifiers_run,
         "verifier_results": verifier_results,
         "verifier_modifications": verifier_modifications,
+        "test_changes": test_changes,
         "verifiers_skipped_reason": verifiers_skipped_reason,
     }
 
@@ -5698,6 +5780,72 @@ _TEST_FILENAME_RE = re.compile(
     r"(?:^tests?\.py$|^conftest\.py$|^test_[^/]+\.py$|_test\.(?:py|go|rs)$|[.-](?:e2e-)?(?:test|spec)\.[a-z0-9]+$|\.cy\.[a-z0-9]+$|(?:Test|Tests|Spec)\.(?:java|kt|scala|cs|swift)$)",
     re.IGNORECASE,
 )
+
+
+_TEST_ASSERT_RE = re.compile(
+    r"(?:\b(expect|assertEqual|assertTrue|assertFalse|assertRaises|assertIn|assertNotIn)\s*\(|\bassert\s+\S)"
+)
+
+
+def _count_assertion_lines(text: str) -> int:
+    return sum(1 for line in text.splitlines() if _TEST_ASSERT_RE.search(line))
+
+
+def _git_show_text(root: Path, ref: str, rel_path: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"{ref}:./{rel_path}"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError:
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def summarize_test_changes(
+    root: Path,
+    base_ref: str,
+    head_ref: str,
+    ignore_globs: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """List every changed test file with assertion-line counts before/after, so reviewers see test edits
+    even when no tests-not-weakened rule fires (semantic weakening is not detectable syntactically)."""
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--relative", "--no-renames", "--name-status", "-z", base_ref, head_ref],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return []
+    if proc.returncode != 0:
+        return []
+    parts = [x for x in proc.stdout.split("\0") if x]
+    changes: list[dict[str, Any]] = []
+    for i in range(0, len(parts) - 1, 2):
+        status, rel = parts[i][:1], parts[i + 1].replace("\\", "/")
+        if not _is_test_file(rel):
+            continue
+        if any(_glob_matches(rel, pat) for pat in _DEFAULT_TESTS_NOT_WEAKENED_IGNORE):
+            continue
+        if any(_glob_matches(rel, pat) for pat in (ignore_globs or [])):
+            continue
+        before = _git_show_text(root, base_ref, rel) if status != "A" else ""
+        after = _git_show_text(root, head_ref, rel) if status != "D" else ""
+        changes.append(
+            {
+                "path": rel,
+                "status": {"A": "added", "D": "deleted", "M": "modified"}.get(status, status),
+                "assertions_before": _count_assertion_lines(before or ""),
+                "assertions_after": _count_assertion_lines(after or ""),
+            }
+        )
+    return sorted(changes, key=lambda c: c["path"])
 
 
 def _is_test_file(rel_path: str) -> bool:
@@ -5824,9 +5972,7 @@ def check_tests_not_weakened(
         (re.compile(r'"strictNullChecks"\s*:\s*false\b'), "tsconfig strictness regression (strictNullChecks: false)"),
         (re.compile(r'"skipLibCheck"\s*:\s*true\b'), "tsconfig strictness regression (skipLibCheck: true)"),
     ]
-    assert_re = re.compile(
-        r"(?:\b(expect|assertEqual|assertTrue|assertFalse|assertRaises|assertIn|assertNotIn)\s*\(|\bassert\s+\S)"
-    )
+    assert_re = _TEST_ASSERT_RE
 
     for line in proc.stdout.splitlines():
         if line.startswith("--- a/"):
@@ -6860,6 +7006,94 @@ def format_audit_sarif(findings: list[dict[str, Any]], version: str = "1.0.0") -
     }
     return json.dumps(sarif, indent=2)
 
+
+AUDIT_BASELINE_REL = ".batten/audit-baseline.json"
+_BASELINE_MSG_PREFIX_RE = re.compile(r"^(?:SECURITY|WARNING)\s+")
+_BASELINE_LOC_PREFIX_RE = re.compile(r"^\S+?:\d+:\s*")
+
+
+def _audit_fingerprint(finding: dict[str, Any]) -> tuple[str, str, str]:
+    """Stable identity for a finding: rule, path, and message without the `path:line:` location prefix."""
+    rule = str(finding.get("rule_id") or finding.get("code") or "BATTEN")
+    path = str(finding.get("path") or finding.get("file") or "")
+    msg = _BASELINE_MSG_PREFIX_RE.sub("", str(finding.get("message", "")).strip())
+    msg = _BASELINE_LOC_PREFIX_RE.sub("", msg)
+    return rule, path, msg
+
+
+def build_audit_baseline(findings: list[dict[str, Any]]) -> dict[str, Any]:
+    counts: dict[tuple[str, str, str], int] = {}
+    for f in findings:
+        if str(f.get("rule_id") or "").startswith("BATTEN-BASELINE"):
+            continue
+        key = _audit_fingerprint(f)
+        counts[key] = counts.get(key, 0) + 1
+    entries = [
+        {"rule_id": r, "path": p, "message": m, "count": c}
+        for (r, p, m), c in sorted(counts.items())
+    ]
+    return {"version": 1, "findings": entries}
+
+
+def load_audit_baseline(root: Path) -> tuple[dict[tuple[str, str, str], int] | None, list[dict[str, Any]]]:
+    """Return (baseline counts or None when absent, fail-closed error findings for a malformed baseline)."""
+    fp = root / AUDIT_BASELINE_REL
+    if not fp.exists() and not fp.is_symlink():
+        return None, []
+
+    def _err(msg: str) -> tuple[None, list[dict[str, Any]]]:
+        return None, [
+            {
+                "rule_id": "BATTEN-BASELINE-001",
+                "code": "BATTEN-BASELINE-001",
+                "severity": "error",
+                "file": AUDIT_BASELINE_REL,
+                "path": AUDIT_BASELINE_REL,
+                "line": 1,
+                "message": f"SECURITY {AUDIT_BASELINE_REL}: {msg} (baseline ignored; all findings reported)",
+                "category": "audit",
+            }
+        ]
+
+    if fp.is_symlink() or not fp.is_file():
+        return _err("symlinked or non-regular baseline file forbidden")
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return _err(f"unreadable baseline ({exc.__class__.__name__})")
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("findings"), list):
+        return _err("expected {\"version\": 1, \"findings\": [...]}")
+    counts: dict[tuple[str, str, str], int] = {}
+    for entry in data["findings"]:
+        if not isinstance(entry, dict):
+            return _err("baseline entries must be objects")
+        r, p, m, c = entry.get("rule_id"), entry.get("path"), entry.get("message"), entry.get("count", 1)
+        if not all(isinstance(x, str) and x for x in (r, p, m)) or not isinstance(c, int) or isinstance(c, bool) or c < 1:
+            return _err("each entry needs non-empty rule_id/path/message and a positive integer count")
+        counts[(r, p, m)] = counts.get((r, p, m), 0) + c
+    return counts, []
+
+
+def apply_audit_baseline(
+    findings: list[dict[str, Any]],
+    baseline: dict[tuple[str, str, str], int] | None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Drop findings covered by the baseline (per-fingerprint counts). Returns (remaining, suppressed, stale_entries)."""
+    if not baseline:
+        return list(findings), 0, 0
+    budget = dict(baseline)
+    remaining: list[dict[str, Any]] = []
+    suppressed = 0
+    for f in findings:
+        key = _audit_fingerprint(f)
+        if budget.get(key, 0) > 0:
+            budget[key] -= 1
+            suppressed += 1
+        else:
+            remaining.append(f)
+    stale = sum(1 for v in budget.values() if v > 0)
+    return remaining, suppressed, stale
+
 # === module: shed.py ===
 """Part 1c: Harness Shedding — detects stale rules, dead paths, and model-upgrade pruning candidates."""
 
@@ -7683,6 +7917,74 @@ def _validate_risk_tier_override_patterns(root: Path, overrides: dict[str, list[
     return errors, warnings
 
 
+_BATTEN_ACTION_USES_RE = re.compile(r"""^\s*-?\s*uses:\s*['"]?([A-Za-z0-9_.-]+/batten)@([^'"\s#]+)""")
+_SHA_REF_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _inspect_ci_gate(root: Path, cfg: dict[str, Any]) -> tuple[str, str]:
+    """Advisory: is `batten check --diff` wired into CI, SHA-pinned, and strict about verifier edits?"""
+    wf_dir = root / ".github" / "workflows"
+    wf_files = (
+        sorted(f for f in wf_dir.rglob("*") if f.is_file() and f.suffix.lower() in {".yml", ".yaml"})
+        if wf_dir.is_dir()
+        else []
+    )
+    runs_diff_gate = False
+    unpinned: list[str] = []
+    for wf in wf_files:
+        try:
+            text = wf.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        rel = wf.relative_to(root).as_posix()
+        if re.search(r"batten\s+check\b[^\n]*--diff", text) or "diff_base:" in text:
+            runs_diff_gate = True
+        for line in text.splitlines():
+            m = _BATTEN_ACTION_USES_RE.match(line)
+            if m:
+                runs_diff_gate = runs_diff_gate or "diff_base" in text
+                if not _SHA_REF_RE.match(m.group(2)):
+                    unpinned.append(f"{rel} ({m.group(1)}@{m.group(2)})")
+    issues: list[str] = []
+    if not runs_diff_gate:
+        issues.append("no workflow runs `batten check --diff` (the merge gate is the enforcement boundary)")
+    if unpinned:
+        issues.append("pin the Batten action to a full commit SHA instead of a mutable ref: " + ", ".join(sorted(set(unpinned))))
+    if cfg.get("fail_on_verifier_modified") is not True:
+        issues.append("`fail_on_verifier_modified` is off, so verifier/workflow edits only warn")
+    if issues:
+        return "warn", "; ".join(issues)
+    return "ok", "diff gate wired, SHA-pinned, strict on verifier edits (also make it a required status check)"
+
+
+def _inspect_sandbox(root: Path, hooks_text: str) -> tuple[str, str] | None:
+    """Advisory: shell-guard is a guardrail, so recommend a harness sandbox when it is configured."""
+    if "builtin:shell-guard" not in hooks_text:
+        return None
+    found: list[str] = []
+    claude = root / ".claude" / "settings.json"
+    try:
+        data = json.loads(claude.read_text(encoding="utf-8")) if claude.is_file() else {}
+        sb = data.get("sandbox") if isinstance(data, dict) else None
+        if isinstance(sb, dict) and sb.get("enabled") is True:
+            found.append("claude")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    codex = root / ".codex" / "config.toml"
+    try:
+        if codex.is_file() and re.search(r'^\s*sandbox_mode\s*=\s*"(?:workspace-write|read-only)"', codex.read_text(encoding="utf-8"), re.M):
+            found.append("codex")
+    except (OSError, UnicodeDecodeError):
+        pass
+    if found:
+        return "ok", f"harness sandbox configured in repo settings ({', '.join(found)})"
+    return (
+        "warn",
+        "builtin:shell-guard is a guardrail, not a sandbox; no repo-level harness sandbox found "
+        "(enable Claude Code `sandbox.enabled` / Codex `sandbox_mode`, or run agents in a container/VM)",
+    )
+
+
 def run_doctor(root: Path, *, include_shed: bool = False) -> dict[str, Any]:
     """Inspect environment, harness wiring, compile drift, invariants, skill lockfile, and leases."""
     checks: list[dict[str, Any]] = []
@@ -7829,6 +8131,17 @@ def run_doctor(root: Path, *, include_shed: bool = False) -> dict[str, Any]:
         else:
             total_pats = sum(len(v) for v in cfg["risk_tier_overrides"].values())
             add("risk_tier_overrides", "ok", f"{total_pats} pattern(s) validated")
+
+    gate_status, gate_detail = _inspect_ci_gate(root, cfg)
+    add("ci_gate", gate_status, gate_detail)
+    hooks_path = root / "hooks.yaml"
+    try:
+        hooks_text = hooks_path.read_text(encoding="utf-8") if hooks_path.is_file() else ""
+    except (OSError, UnicodeDecodeError):
+        hooks_text = ""
+    sandbox = _inspect_sandbox(root, hooks_text)
+    if sandbox is not None:
+        add("sandbox", sandbox[0], sandbox[1])
 
     rule_targets = cfg.get("rule_targets", [])
     if rule_targets:
@@ -8613,6 +8926,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     warnings: list[str] = result.get("warnings", [])
     notes: list[str] = result["notes"]
     findings: list[dict[str, object]] = result.get("findings", [])
+    test_changes: list[dict[str, object]] = result.get("test_changes", [])
 
     if as_json:
         payload = {
@@ -8628,6 +8942,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             "verifiers_run": result.get("verifiers_run", 0),
             "verifier_results": result.get("verifier_results", []),
             "verifier_modifications": result.get("verifier_modifications", []),
+            "test_changes": result.get("test_changes", []),
             "verifiers_skipped_reason": result.get("verifiers_skipped_reason"),
         }
         print(json.dumps(payload, indent=2))
@@ -8647,10 +8962,16 @@ def cmd_check(args: argparse.Namespace) -> int:
             prop_str = (" " + ",".join(props)) if props else ""
             msg = _escape_github_data(str(f.get("message", "")))
             print(f"::{gh_level}{prop_str}::{msg}")
+        for tc in test_changes:
+            msg = _escape_github_data(f"test file {_describe_test_change(tc)} — review for semantic weakening")
+            print(f"::notice file={_escape_github_property(str(tc['path']))}::{msg}")
+        _write_github_step_summary(result)
         return 1 if errors else 0
 
     for n in notes:
         print(f"ℹ {n}")
+    for tc in test_changes:
+        print(f"ℹ test file {_describe_test_change(tc)} — review for semantic weakening")
     for w in warnings:
         print(f"⚠ {w}", file=sys.stderr)
     if errors:
@@ -8659,6 +8980,54 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 1
     print("✓ batten check passed")
     return 0
+
+
+def _describe_test_change(tc: dict[str, object]) -> str:
+    return f"{tc.get('status')}: {tc.get('path')} (assertions {tc.get('assertions_before')} -> {tc.get('assertions_after')})"
+
+
+def _write_github_step_summary(result: dict[str, object]) -> None:
+    """Append a one-screen reviewer summary to $GITHUB_STEP_SUMMARY when running in GitHub Actions."""
+    target = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if not target:
+        return
+    errors = list(result.get("errors", []) or [])
+    warnings = list(result.get("warnings", []) or [])
+    mods = list(result.get("verifier_modifications", []) or [])
+    tcs = list(result.get("test_changes", []) or [])
+    lines = [
+        "## Batten check",
+        "",
+        f"**{'❌ failed' if errors else '✅ passed'}** — {len(errors)} error(s), {len(warnings)} warning(s), "
+        f"{result.get('verifiers_run', 0)} verifier(s) run",
+        "",
+    ]
+    if mods:
+        grouped: dict[tuple[str, str], list[str]] = {}
+        for m in mods:
+            ids = grouped.setdefault((str(m.get("path")), str(m.get("kind"))), [])
+            if m.get("invariant_id"):
+                ids.append(str(m.get("invariant_id")))
+        lines += ["### Verifiers modified", "", "| Path | Kind | Invariants |", "|---|---|---|"]
+        lines += [
+            f"| `{path}` | {kind} | {', '.join(f'`{i}`' for i in ids) or '—'} |"
+            for (path, kind), ids in grouped.items()
+        ]
+        lines.append("")
+    if tcs:
+        lines += ["### Test files changed", "", "| Path | Change | Assertions before → after |", "|---|---|---|"]
+        lines += [
+            f"| `{t.get('path')}` | {t.get('status')} | {t.get('assertions_before')} → {t.get('assertions_after')} |"
+            for t in tcs
+        ]
+        lines.append("")
+    if errors:
+        lines += ["### Errors", ""] + [f"- {e}" for e in errors] + [""]
+    try:
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -8671,6 +9040,27 @@ def cmd_audit(args: argparse.Namespace) -> int:
     out_fmt = raw_fmt or "text"
     root = Path(args.root).resolve()
     detailed = audit_repo_detailed(root)
+    if getattr(args, "write_baseline", False):
+        if getattr(args, "no_baseline", False):
+            print("✗ --write-baseline cannot be combined with --no-baseline", file=sys.stderr)
+            return 2
+        target = root / AUDIT_BASELINE_REL
+        if target.is_symlink() or (target.parent.exists() and target.parent.is_symlink()):
+            print(f"✗ refusing to write symlinked {AUDIT_BASELINE_REL}", file=sys.stderr)
+            return 1
+        baseline = build_audit_baseline(detailed)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(baseline, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"✓ wrote {AUDIT_BASELINE_REL} ({len(detailed)} finding(s), {len(baseline['findings'])} fingerprint(s)); "
+            "review and commit it — changes to it are flagged as verifier-modified by `batten check --diff`"
+        )
+        return 0
+    suppressed = stale = 0
+    if not getattr(args, "no_baseline", False):
+        baseline_counts, baseline_errs = load_audit_baseline(root)
+        detailed, suppressed, stale = apply_audit_baseline(detailed, baseline_counts)
+        detailed = baseline_errs + detailed
     errors = [f for f in detailed if f.get("severity", "error") == "error"]
     warnings = [f for f in detailed if f.get("severity") == "warning"]
     if as_json:
@@ -8678,6 +9068,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
             "ok": len(errors) == 0,
             "error_count": len(errors),
             "warning_count": len(warnings),
+            "baselined_count": suppressed,
+            "stale_baseline_entries": stale,
             "findings": detailed,
             "errors": errors,
             "warnings": warnings,
@@ -8696,7 +9088,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
             ef = _escape_github_property(str(f.get("path") or f.get("file", "")))
             emsg = _escape_github_data(f"{f.get('code') or f.get('rule_id', 'BATTEN')}: {f['message']}")
             print(f"::error file={ef},line={f.get('line', 1)}::{emsg}")
+        if suppressed:
+            print(f"::notice file={AUDIT_BASELINE_REL}::{suppressed} audit finding(s) accepted by baseline")
         return 1 if errors else 0
+    if suppressed or stale:
+        print(
+            f"ℹ {suppressed} finding(s) accepted by {AUDIT_BASELINE_REL}"
+            + (f"; {stale} baseline entr{'y' if stale == 1 else 'ies'} no longer match (re-run --write-baseline to prune)" if stale else "")
+        )
     for w in warnings:
         print(f"⚠ {w['message']}", file=sys.stderr)
     if errors:
@@ -9029,6 +9428,12 @@ def main() -> int:
     p_aud.add_argument("--sarif", action="store_true", help="Emit SARIF 2.1.0 JSON for GitHub Code Scanning")
     p_aud.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_aud.add_argument("--output-format", choices=["text", "github"], default=None, help="Output format (text or GitHub Actions annotations)")
+    p_aud.add_argument(
+        "--write-baseline",
+        action="store_true",
+        help=f"Accept all current findings into {AUDIT_BASELINE_REL} so later runs fail only on new findings",
+    )
+    p_aud.add_argument("--no-baseline", action="store_true", help=f"Ignore {AUDIT_BASELINE_REL} and report every finding")
     p_aud.set_defaults(func=cmd_audit)
 
     p_sk = sub.add_parser("skills", help="Inspect discovered skills, budgets, git tracking, and lock status")

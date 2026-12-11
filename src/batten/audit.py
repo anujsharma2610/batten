@@ -699,3 +699,91 @@ def format_audit_sarif(findings: list[dict[str, Any]], version: str = "1.0.0") -
         ],
     }
     return json.dumps(sarif, indent=2)
+
+
+AUDIT_BASELINE_REL = ".batten/audit-baseline.json"
+_BASELINE_MSG_PREFIX_RE = re.compile(r"^(?:SECURITY|WARNING)\s+")
+_BASELINE_LOC_PREFIX_RE = re.compile(r"^\S+?:\d+:\s*")
+
+
+def _audit_fingerprint(finding: dict[str, Any]) -> tuple[str, str, str]:
+    """Stable identity for a finding: rule, path, and message without the `path:line:` location prefix."""
+    rule = str(finding.get("rule_id") or finding.get("code") or "BATTEN")
+    path = str(finding.get("path") or finding.get("file") or "")
+    msg = _BASELINE_MSG_PREFIX_RE.sub("", str(finding.get("message", "")).strip())
+    msg = _BASELINE_LOC_PREFIX_RE.sub("", msg)
+    return rule, path, msg
+
+
+def build_audit_baseline(findings: list[dict[str, Any]]) -> dict[str, Any]:
+    counts: dict[tuple[str, str, str], int] = {}
+    for f in findings:
+        if str(f.get("rule_id") or "").startswith("BATTEN-BASELINE"):
+            continue
+        key = _audit_fingerprint(f)
+        counts[key] = counts.get(key, 0) + 1
+    entries = [
+        {"rule_id": r, "path": p, "message": m, "count": c}
+        for (r, p, m), c in sorted(counts.items())
+    ]
+    return {"version": 1, "findings": entries}
+
+
+def load_audit_baseline(root: Path) -> tuple[dict[tuple[str, str, str], int] | None, list[dict[str, Any]]]:
+    """Return (baseline counts or None when absent, fail-closed error findings for a malformed baseline)."""
+    fp = root / AUDIT_BASELINE_REL
+    if not fp.exists() and not fp.is_symlink():
+        return None, []
+
+    def _err(msg: str) -> tuple[None, list[dict[str, Any]]]:
+        return None, [
+            {
+                "rule_id": "BATTEN-BASELINE-001",
+                "code": "BATTEN-BASELINE-001",
+                "severity": "error",
+                "file": AUDIT_BASELINE_REL,
+                "path": AUDIT_BASELINE_REL,
+                "line": 1,
+                "message": f"SECURITY {AUDIT_BASELINE_REL}: {msg} (baseline ignored; all findings reported)",
+                "category": "audit",
+            }
+        ]
+
+    if fp.is_symlink() or not fp.is_file():
+        return _err("symlinked or non-regular baseline file forbidden")
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return _err(f"unreadable baseline ({exc.__class__.__name__})")
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("findings"), list):
+        return _err("expected {\"version\": 1, \"findings\": [...]}")
+    counts: dict[tuple[str, str, str], int] = {}
+    for entry in data["findings"]:
+        if not isinstance(entry, dict):
+            return _err("baseline entries must be objects")
+        r, p, m, c = entry.get("rule_id"), entry.get("path"), entry.get("message"), entry.get("count", 1)
+        if not all(isinstance(x, str) and x for x in (r, p, m)) or not isinstance(c, int) or isinstance(c, bool) or c < 1:
+            return _err("each entry needs non-empty rule_id/path/message and a positive integer count")
+        counts[(r, p, m)] = counts.get((r, p, m), 0) + c
+    return counts, []
+
+
+def apply_audit_baseline(
+    findings: list[dict[str, Any]],
+    baseline: dict[tuple[str, str, str], int] | None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Drop findings covered by the baseline (per-fingerprint counts). Returns (remaining, suppressed, stale_entries)."""
+    if not baseline:
+        return list(findings), 0, 0
+    budget = dict(baseline)
+    remaining: list[dict[str, Any]] = []
+    suppressed = 0
+    for f in findings:
+        key = _audit_fingerprint(f)
+        if budget.get(key, 0) > 0:
+            budget[key] -= 1
+            suppressed += 1
+        else:
+            remaining.append(f)
+    stale = sum(1 for v in budget.values() if v > 0)
+    return remaining, suppressed, stale

@@ -24,7 +24,7 @@ Refuses to overwrite hand-authored hook or scoped-rule files and prunes stale Ba
 
 ### `batten check [--verify-invariants] [--diff <ref>] [--ack-verifier-modified] [--json] [--output-format text|github]`
 Runs all deterministic checks in static-first order:
-1. `.batten/config.json` strict schema validation (`max_active_skills`, `max_skill_meta_chars`, `rule_targets`, `tests_not_weakened_ignore`, `risk_tier_overrides`, `fail_on_verifier_modified`, `shell_guard`, `roles`)
+1. `.batten/config.json` strict schema validation (`max_active_skills`, `max_skill_meta_chars`, `rule_targets`, `tests_not_weakened_ignore`, `risk_tier_overrides`, `fail_on_verifier_modified`, `verifier_paths`, `shell_guard`, `roles`)
 2. `AGENTS.md` sync & size budget
 3. Strict 6-key `SKILL.md` validation and metadata budget
 4. Closed-inventory `.batten/skill-policy.json` SHA-256 verification
@@ -34,15 +34,16 @@ Runs all deterministic checks in static-first order:
 8. `--diff <ref>` fail-closed merge-base validation:
    - `tests-not-weakened` (TS/Jest/Vitest/Python skips, suppressions, strictness/threshold drops, and net assertion drops; auto-ignores `bin/batten`, `dist/batten`, and base-pinned `tests_not_weakened_ignore`)
    - Base-pinned `roles` write-authority enforcement across commits using `--diff-merges=remerge` (catches direct edits, `git mv` renames, conflict resolutions, and evil merges while allowing clean merges)
-   - `verifier-modified` detection on invariant contracts, `verify:` targets, `verify_deps:`, `.batten/config.json`, `hooks.yaml`, compiled hook configs, `dist/batten`, and `.github/workflows/*` / `.github/actions/*/action.yml|yaml`
+   - `verifier-modified` detection on invariant contracts, `verify:` targets, `verify_deps:`, `.batten/config.json`, `.batten/audit-baseline.json`, `hooks.yaml`, compiled hook configs, `dist/batten`, `.github/workflows/*` / `.github/actions/*/action.yml|yaml`, local actions referenced as `uses: ./<dir>` (kind `local_action`; everything under the referenced dir), and `verifier_paths` globs (kind `verifier_path`; base-pinned, unioned with head)
+   - `test_changes`: every changed test file with assertion-line counts before/after, reported even when no `tests-not-weakened` rule fires (`--json` key, `ℹ` text lines, `::notice` annotations, and a `$GITHUB_STEP_SUMMARY` table in `--output-format github`)
 9. `--verify-invariants`: executes bound `verify:` tests/commands serially with `BATTEN_CHANGESET_FILE`, `BATTEN_BASE_REF` (merge base), `BATTEN_MERGE_BASE`, and `BATTEN_HEAD_SHA`; reports per-verifier `verifier_results` and unified `findings` (`path`, `code`, `remediation`)
 
-Pass `--ack-verifier-modified` (or set `BATTEN_ACK_VERIFIER_MODIFIED=true` in CI) after independent human review to downgrade `verifier-modified` errors to annotated warnings when `fail_on_verifier_modified: true` is active. Commit trailers are never trusted, and `--ack-verifier-modified` is ignored whenever the diff modifies `.github/workflows/**`, `.github/actions/**`, or `action.y*ml`. In CI, supply `ack_verifier_modified` from outside the repo (repository/environment variable, environment approval, or `workflow_dispatch` input) alongside `CODEOWNERS` / branch protection on workflow files.
+Pass `--ack-verifier-modified` (or set `BATTEN_ACK_VERIFIER_MODIFIED=true` in CI) after independent human review to downgrade `verifier-modified` errors to annotated warnings when `fail_on_verifier_modified: true` is active. Commit trailers are never trusted, and `--ack-verifier-modified` is ignored whenever the diff modifies `.github/workflows/**`, `.github/actions/**`, `action.y*ml`, or a local `uses: ./<dir>` action. In CI, supply `ack_verifier_modified` from outside the repo (repository/environment variable, environment approval, or `workflow_dispatch` input) alongside `CODEOWNERS` / branch protection on workflow files.
 
 `--json` and `--output-format` are mutually exclusive (exit code `2` if combined).
 
 ### `batten doctor [--shed] [--json]`
-Inspects Python 3.9+, Git, `.batten/config.json`, `risk_tier_overrides` (prefix/token validation: error on malformed patterns, warning on 0-match patterns), `AGENTS.md` sync, compiled hook configs (including Kiro schema validation), invariants, compiled scoped rules, skill policy, harness pointers, and active leases. Pass `--shed` to include `AGENTS.src.md` model-upgrade rule-shedding and dead-path diagnostics.
+Inspects Python 3.9+, Git, `.batten/config.json`, `risk_tier_overrides` (prefix/token validation: error on malformed patterns, warning on 0-match patterns), `AGENTS.md` sync, compiled hook configs (including Kiro schema validation), invariants, compiled scoped rules, skill policy, harness pointers, and active leases. Advisory `ci_gate` warns when no workflow runs `batten check --diff`, the Batten action is referenced by a mutable ref instead of a full commit SHA, or `fail_on_verifier_modified` is off; advisory `sandbox` warns when `builtin:shell-guard` is configured but no repo-level Claude Code `sandbox.enabled` / Codex `sandbox_mode` is found. Pass `--shed` to include `AGENTS.src.md` model-upgrade rule-shedding and dead-path diagnostics.
 
 ### `batten mcp`
 Runs the zero-dependency stdio JSON-RPC 2.0 MCP server exposing `batten_context`, `batten_intent_list`, `batten_check`, `batten_audit`, `batten_doctor`, `batten_status`, and `batten_lease` *(deprecated in v1.5.0)*.
@@ -50,8 +51,10 @@ Runs the zero-dependency stdio JSON-RPC 2.0 MCP server exposing `batten_context`
 ### `batten skills report [--json]`
 Read-only inventory of all discovered skills (`skills/`, `.agents/skills/`, `src/skills/`) showing per-skill metadata size, Git tracked vs. untracked status, external `skills-lock.json` match, and Batten lock status against configured budgets.
 
-### `batten audit [--sarif] [--json] [--output-format text|github]`
+### `batten audit [--sarif] [--json] [--output-format text|github] [--write-baseline | --no-baseline]`
 Scans skills, `hooks.yaml`, `scripts/hooks/`, native hook configs across all harnesses, `AGENTS*.md`, `batten/invariants/**/*.md`, `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `.cursor/rules/*.mdc`, `.claude/rules/*.md`, `.windsurf/rules/*.md`, `.kiro/steering/*.md`, and `.junie/guidelines.md` for `BATTEN-SEC-001` through `BATTEN-SEC-010`, `BATTEN-LOCK-001`, `BATTEN-AUDIT-UNINSPECTED`, and `BATTEN-SKILL-COLLISION`. Emits unified findings (`path`, `code`, `remediation`, plus legacy `file` and `rule_id` in `--json`).
+
+`--write-baseline` accepts all current findings into `.batten/audit-baseline.json` (fingerprinted by rule, path, and message without line numbers, with per-fingerprint counts), so later runs fail only on *new* findings while moved lines stay accepted. `--json` adds `baselined_count` and `stale_baseline_entries`; `--no-baseline` reports everything. A malformed or symlinked baseline fails closed (`BATTEN-BASELINE-001`, nothing suppressed), and edits to the baseline are flagged as `verifier-modified` by `check --diff`.
 
 ### `batten context [paths...] [--diff <ref>] [--prime] [--json]`
 Returns active invariants whose `applies_to` globs, `verify_deps`, invariant file paths, bound test files, or `@batten` anchors match the target files or directories (or Git diff when no paths are passed). `--prime` adds repository status and `.agent/CONTINUITY.md`.
@@ -104,6 +107,7 @@ All keys are optional; unknown keys or wrong types fail closed in `check`, `doct
 | `tests_not_weakened_ignore` | `list[str]` | `[]` | Extra POSIX globs ignored by `tests-not-weakened` (in addition to `bin/batten` and `dist/batten`) |
 | `risk_tier_overrides` | `dict[str, list[str]]` | `{}` | Optional `critical`, `high`, and `low` path/prefix/token overrides for `classify_risk_tier()` |
 | `fail_on_verifier_modified` | `bool` | `false` | Promote `verifier-modified` warnings to blocking `check` errors (base-pinned in `--diff` mode) |
+| `verifier_paths` | `list[str]` | `[]` | Extra POSIX globs (e.g. CI helper scripts) treated as verifiers: changes emit `verifier-modified` (kind `verifier_path`). Base-pinned in `--diff` mode and unioned with head, so a PR can add but not remove protection |
 | `shell_guard` | `object` | `{}` | Repo-specific `presets` (`shared-checkout`, `ios-simulator`, `local-db`) and custom `deny` rules (`id`, `reason`, optional `remediation`, exactly one of `argv` or `script`, optional `any_args` / `unless_args`) |
 | `roles` | `dict[str, object]` | `{}` | Role write-authority map: `<role>: { authors: [...], allow_write: [...], deny_write: [...] }` enforced in `check --diff` (base-pinned) and `builtin:role-guard` |
 

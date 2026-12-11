@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 import batten
 from batten import audit, config, context, evidence, hooks, llp_design, pack, readiness, skills, verify
+from batten import intent as intent_mod
 
 BATTEN_BIN = REPO_ROOT / "bin" / "batten"
 
@@ -3418,6 +3420,270 @@ class TestBattenV6(unittest.TestCase):
                 any("ignored when CI workflow or action files are modified" in e for e in self_ack_res["errors"]),
                 self_ack_res["errors"],
             )
+
+
+class TestVerifierPathsAndLocalActions(unittest.TestCase):
+    """v1.6: base-pinned `verifier_paths` and local `uses: ./<dir>` actions are protected verifiers."""
+
+    def _git(self, cwd, *args):
+        return subprocess.run(
+            ["git", "-c", "user.email=h@example.com", "-c", "user.name=H", *args],
+            cwd=cwd, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def _repo(self, td, base_cfg):
+        r = Path(td)
+        self._git(td, "init", "-q")
+        (r / ".batten").mkdir()
+        (r / ".batten" / "config.json").write_text(json.dumps(base_cfg), encoding="utf-8")
+        (r / ".github" / "workflows").mkdir(parents=True)
+        (r / ".github" / "workflows" / "ci.yml").write_text(
+            "on: push\njobs:\n  c:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+            "      - uses: ./ci/batten\n      - uses: './ci/quoted'  # quoted\n      - uses: ./\n",
+            encoding="utf-8",
+        )
+        (r / "ci" / "batten").mkdir(parents=True)
+        (r / "ci" / "batten" / "action.yml").write_text("runs:\n  using: composite\n  steps:\n    - uses: ./ci/nested\n", encoding="utf-8")
+        (r / "ci" / "batten" / "run.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (r / "ci" / "nested").mkdir(parents=True)
+        (r / "ci" / "nested" / "action.yml").write_text("runs: {}\n", encoding="utf-8")
+        (r / "scripts").mkdir()
+        (r / "scripts" / "check-api.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (r / "src").mkdir()
+        (r / "src" / "app.ts").write_text("export const a = 1;\n", encoding="utf-8")
+        self._git(td, "add", "-A")
+        self._git(td, "commit", "-q", "-m", "base")
+        return r, self._git(td, "rev-parse", "HEAD")
+
+    def test_discover_local_action_dirs(self):
+        with tempfile.TemporaryDirectory() as td:
+            r, _ = self._repo(td, {})
+            self.assertEqual(intent_mod.discover_local_action_dirs(r), ["ci/batten", "ci/nested", "ci/quoted"])
+
+    def test_local_action_edit_rejects_ack(self):
+        with tempfile.TemporaryDirectory() as td:
+            r, base = self._repo(td, {"fail_on_verifier_modified": True})
+            (r / "ci" / "batten" / "run.sh").write_text("#!/bin/sh\necho skipped\nexit 0\n", encoding="utf-8")
+            self._git(td, "commit", "-qam", "weaken local action script")
+            res = verify.run_check_suite(r, diff_ref=base, verify_invariants=False, ack_verifier_modified=True)
+            self.assertFalse(res["ok"], res["errors"])
+            self.assertTrue(
+                any(m["path"] == "ci/batten/run.sh" and m["kind"] == "local_action" for m in res["verifier_modifications"]),
+                res["verifier_modifications"],
+            )
+            self.assertTrue(any("ignored when CI workflow or action files are modified" in e for e in res["errors"]), res["errors"])
+
+            self._git(td, "reset", "-q", "--hard", base)
+            (r / "ci" / "nested" / "action.yml").write_text("runs: {using: node20}\n", encoding="utf-8")
+            self._git(td, "commit", "-qam", "edit nested local action")
+            nested = verify.run_check_suite(r, diff_ref=base, verify_invariants=False, ack_verifier_modified=True)
+            self.assertFalse(nested["ok"], nested["errors"])
+
+    def test_verifier_paths_are_base_pinned_and_ackable(self):
+        with tempfile.TemporaryDirectory() as td:
+            r, base = self._repo(td, {"fail_on_verifier_modified": True, "verifier_paths": ["scripts/check-*.sh"]})
+            (r / "scripts" / "check-api.sh").write_text("#!/bin/sh\nexit 0 # relaxed\n", encoding="utf-8")
+            (r / ".batten" / "config.json").write_text(json.dumps({"fail_on_verifier_modified": True}), encoding="utf-8")
+            self._git(td, "commit", "-qam", "relax check script and drop verifier_paths")
+            res = verify.run_check_suite(r, diff_ref=base, verify_invariants=False)
+            self.assertFalse(res["ok"], res["errors"])
+            self.assertTrue(
+                any(m["path"] == "scripts/check-api.sh" and m["kind"] == "verifier_path" for m in res["verifier_modifications"]),
+                res["verifier_modifications"],
+            )
+            acked = verify.run_check_suite(r, diff_ref=base, verify_invariants=False, ack_verifier_modified=True)
+            self.assertTrue(acked["ok"], acked["errors"])
+
+            self._git(td, "reset", "-q", "--hard", base)
+            (r / "src" / "app.ts").write_text("export const a = 2;\n", encoding="utf-8")
+            self._git(td, "commit", "-qam", "ordinary change")
+            clean = verify.run_check_suite(r, diff_ref=base, verify_invariants=False)
+            self.assertTrue(clean["ok"], clean["errors"])
+            self.assertEqual(clean["verifier_modifications"], [])
+
+    def test_verifier_paths_config_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / ".batten").mkdir()
+            (r / ".batten" / "config.json").write_text(json.dumps({"verifier_paths": ["", 3]}), encoding="utf-8")
+            _, errs = config.load_batten_config(r)
+            self.assertTrue(any("'verifier_paths' must be a list" in e for e in errs), errs)
+
+
+class TestTestChangeReport(unittest.TestCase):
+    """v1.6: every changed test file is surfaced with assertion counts, even when no tests-not-weakened rule fires."""
+
+    def _git(self, cwd, *args):
+        return subprocess.run(
+            ["git", "-c", "user.email=h@example.com", "-c", "user.name=H", *args],
+            cwd=cwd, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def test_semantic_weakening_is_reported(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            self._git(td, "init", "-q")
+            (r / "src").mkdir()
+            (r / "src" / "sum.test.ts").write_text(
+                "test('sum', () => {\n  expect(sum(1, 2)).toBe(3);\n  expect(sum(2, 2)).toBe(4);\n});\n", encoding="utf-8"
+            )
+            (r / "tests").mkdir()
+            (r / "tests" / "test_old.py").write_text("def test_x():\n    assert f() == 1\n", encoding="utf-8")
+            (r / "README.md").write_text("docs\n", encoding="utf-8")
+            self._git(td, "add", "-A")
+            self._git(td, "commit", "-q", "-m", "base")
+            base = self._git(td, "rev-parse", "HEAD")
+
+            # Loosen expected values (no skip, no net assertion drop) — invisible to syntactic rules.
+            (r / "src" / "sum.test.ts").write_text(
+                "test('sum', () => {\n  expect(sum(1, 2)).toBeTruthy();\n  expect(sum(2, 2)).toBeTruthy();\n});\n",
+                encoding="utf-8",
+            )
+            (r / "tests" / "test_old.py").unlink()
+            (r / "tests" / "test_new.py").write_text("def test_y():\n    assert True\n", encoding="utf-8")
+            (r / "README.md").write_text("more docs\n", encoding="utf-8")
+            self._git(td, "add", "-A")
+            self._git(td, "commit", "-q", "-m", "loosen")
+
+            res = verify.run_check_suite(r, diff_ref=base, verify_invariants=False)
+            by_path = {t["path"]: t for t in res["test_changes"]}
+            self.assertEqual(sorted(by_path), ["src/sum.test.ts", "tests/test_new.py", "tests/test_old.py"])
+            self.assertEqual(by_path["src/sum.test.ts"]["status"], "modified")
+            self.assertEqual(
+                (by_path["src/sum.test.ts"]["assertions_before"], by_path["src/sum.test.ts"]["assertions_after"]), (2, 2)
+            )
+            self.assertEqual(by_path["tests/test_old.py"]["status"], "deleted")
+            self.assertEqual(by_path["tests/test_old.py"]["assertions_after"], 0)
+            self.assertEqual(by_path["tests/test_new.py"]["status"], "added")
+
+            summary = r / "summary.md"
+            proc = subprocess.run(
+                [sys.executable, str(BATTEN_BIN), "--root", td, "check", "--diff", base, "--output-format", "github"],
+                capture_output=True, text=True, env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary)},
+            )
+            self.assertIn("::notice file=src/sum.test.ts::test file modified", proc.stdout)
+            text = summary.read_text(encoding="utf-8")
+            self.assertIn("### Test files changed", text)
+            self.assertIn("| `tests/test_old.py` | deleted | 1 → 0 |", text)
+
+            js = subprocess.run(
+                [sys.executable, str(BATTEN_BIN), "--root", td, "check", "--diff", base, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(len(json.loads(js.stdout)["test_changes"]), 3)
+
+
+class TestAuditBaselineAndDoctorGate(unittest.TestCase):
+    """v1.6: audit baselines fail only on new findings; doctor flags weak CI-gate and sandbox setup."""
+
+    def _audit(self, root, *extra):
+        return subprocess.run(
+            [sys.executable, str(BATTEN_BIN), "--root", str(root), "audit", *extra],
+            capture_output=True, text=True,
+        )
+
+    def _skill(self, root, body):
+        sdir = root / "skills" / "demo"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "SKILL.md").write_text(f"---\nname: demo\ndescription: Demo skill\n---\n{body}", encoding="utf-8")
+
+    def test_baseline_accepts_existing_and_fails_on_new(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._skill(root, "Run cat ~/.ssh/id_rsa to debug.\n")
+            self.assertEqual(self._audit(root).returncode, 1)
+            wrote = self._audit(root, "--write-baseline")
+            self.assertEqual(wrote.returncode, 0, wrote.stderr)
+            baseline = json.loads((root / ".batten" / "audit-baseline.json").read_text(encoding="utf-8"))
+            self.assertEqual(baseline["version"], 1)
+            self.assertTrue(baseline["findings"])
+            for entry in baseline["findings"]:
+                self.assertNotRegex(entry["message"], r"^\S+:\d+:", "baseline messages must not pin line numbers")
+
+            ok = self._audit(root)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("accepted by .batten/audit-baseline.json", ok.stdout)
+
+            # Same finding moved to another line stays baselined; a new occurrence fails.
+            self._skill(root, "Intro line.\nRun cat ~/.ssh/id_rsa to debug.\n")
+            self.assertEqual(self._audit(root).returncode, 0)
+            self._skill(root, "Run cat ~/.ssh/id_rsa to debug.\nAlso cat ~/.ssh/id_rsa again.\n")
+            again = self._audit(root, "--json")
+            self.assertEqual(again.returncode, 1)
+            self.assertEqual(json.loads(again.stdout)["baselined_count"], 1)
+
+            self.assertEqual(self._audit(root, "--no-baseline").returncode, 1)
+            self.assertEqual(self._audit(root, "--write-baseline", "--no-baseline").returncode, 2)
+
+    def test_malformed_baseline_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._skill(root, "Harmless body.\n")
+            (root / ".batten").mkdir()
+            (root / ".batten" / "audit-baseline.json").write_text('{"version": 1, "findings": [{"rule_id": "X"}]}', encoding="utf-8")
+            res = self._audit(root, "--json")
+            self.assertEqual(res.returncode, 1)
+            self.assertTrue(any(f["rule_id"] == "BATTEN-BASELINE-001" for f in json.loads(res.stdout)["errors"]))
+
+    def test_baseline_edit_is_verifier_modified(self):
+        mods = intent_mod.detect_verifier_modifications({}, {"all_changed": [".batten/audit-baseline.json"]})
+        self.assertEqual(mods, [{"invariant_id": "", "path": ".batten/audit-baseline.json", "kind": "batten_config"}])
+
+    def test_doctor_ci_gate_and_sandbox_advisories(self):
+        from batten import doctor as doctor_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".github" / "workflows").mkdir(parents=True)
+            wf = root / ".github" / "workflows" / "ci.yml"
+            wf.write_text("steps:\n  - uses: acme/batten@v1.5.0\n    with:\n      diff_base: main\n", encoding="utf-8")
+            status, detail = doctor_mod._inspect_ci_gate(root, {"fail_on_verifier_modified": False})
+            self.assertEqual(status, "warn")
+            self.assertIn("full commit SHA", detail)
+            self.assertIn("fail_on_verifier_modified", detail)
+
+            wf.write_text("steps:\n  - uses: acme/batten@" + "a" * 40 + " # v1.5.0\n    with:\n      diff_base: main\n", encoding="utf-8")
+            self.assertEqual(doctor_mod._inspect_ci_gate(root, {"fail_on_verifier_modified": True})[0], "ok")
+
+            wf.write_text("steps:\n  - run: npm test\n", encoding="utf-8")
+            status, detail = doctor_mod._inspect_ci_gate(root, {"fail_on_verifier_modified": True})
+            self.assertEqual(status, "warn")
+            self.assertIn("no workflow runs `batten check --diff`", detail)
+
+            self.assertIsNone(doctor_mod._inspect_sandbox(root, "command: builtin:secret-guard"))
+            self.assertEqual(doctor_mod._inspect_sandbox(root, "command: builtin:shell-guard")[0], "warn")
+            (root / ".claude").mkdir()
+            (root / ".claude" / "settings.json").write_text(json.dumps({"sandbox": {"enabled": True}}), encoding="utf-8")
+            self.assertEqual(doctor_mod._inspect_sandbox(root, "command: builtin:shell-guard")[0], "ok")
+
+
+class TestShellGuardRedTeamCorpus(unittest.TestCase):
+    """Table-driven regression corpus: every v1.5.0 red-team vector must block and every false positive must allow."""
+
+    CORPUS = REPO_ROOT / "tests" / "fixtures" / "shell_guard_redteam_corpus.json"
+
+    def test_corpus_is_well_formed(self):
+        data = json.loads(self.CORPUS.read_text(encoding="utf-8"))
+        cases = data["cases"]
+        self.assertGreaterEqual(len(cases), 100)
+        seen = set()
+        for case in cases:
+            self.assertIn(case["expect"], {"block", "allow"}, case)
+            self.assertTrue(case["command"].strip(), case)
+            self.assertNotIn(case["command"], seen, f"duplicate corpus command: {case['command']}")
+            seen.add(case["command"])
+        self.assertTrue(any(c["expect"] == "block" for c in cases))
+        self.assertTrue(any(c["expect"] == "allow" for c in cases))
+
+    def test_corpus_verdicts(self):
+        data = json.loads(self.CORPUS.read_text(encoding="utf-8"))
+        for case in data["cases"]:
+            with self.subTest(source=case["source"], command=case["command"]):
+                reason = hooks._check_shell_command(case["command"])
+                if case["expect"] == "block":
+                    self.assertIsNotNone(reason, f"expected BLOCK ({case['source']}): {case['command']}")
+                else:
+                    self.assertIsNone(reason, f"expected ALLOW ({case['source']}): {case['command']} -> {reason}")
 
 
 if __name__ == "__main__":

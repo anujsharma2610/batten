@@ -18,6 +18,7 @@ from .intent import (
     _glob_matches,
     check_invariants,
     detect_verifier_modifications,
+    discover_local_action_dirs,
     load_invariants,
     normalize_diff_ref,
     resolve_git_changeset,
@@ -72,6 +73,7 @@ def run_check_suite(
         diff_gate_err = norm_err
         errors.append(norm_err)
     base_cfg: dict[str, Any] = {}
+    test_changes: list[dict[str, Any]] = []
     if norm_diff is not None:
         changeset, diff_err = resolve_git_changeset(root, norm_diff)
         if diff_err:
@@ -99,6 +101,12 @@ def run_check_suite(
                 )
             )
             warnings.extend(tnw_warnings)
+            test_changes = summarize_test_changes(
+                root,
+                changeset["merge_base_sha"],
+                changeset["head_sha"],
+                ignore_globs=base_ignore,
+            )
             for skipped_path in skipped_by_ignore:
                 warnings.append(
                     f"{skipped_path}: tests-not-weakened skipped via base tests_not_weakened_ignore"
@@ -138,12 +146,22 @@ def run_check_suite(
                 )
                 errors.extend(v_errs)
 
-    verifier_modifications = detect_verifier_modifications(invariants, preloaded_changeset)
+    raw_base_vp = base_cfg.get("verifier_paths")
+    base_vp = [x.strip() for x in raw_base_vp if isinstance(x, str) and x.strip()] if isinstance(raw_base_vp, list) else []
+    # Union of base-pinned and head globs: a PR can add protection but cannot remove base protection.
+    verifier_path_globs = list(dict.fromkeys(base_vp + list(cfg.get("verifier_paths") or [])))
+    verifier_modifications = detect_verifier_modifications(
+        invariants,
+        preloaded_changeset,
+        verifier_path_globs=verifier_path_globs,
+        local_action_dirs=discover_local_action_dirs(root),
+    )
     fail_on_vm = bool(base_cfg.get("fail_on_verifier_modified") is True) or bool(cfg.get("fail_on_verifier_modified"))
     workflow_modified = any(
         m["path"].startswith(".github/workflows/")
         or m["path"].startswith(".github/actions/")
         or m["path"] in {"action.yml", "action.yaml"}
+        or m["kind"] == "local_action"
         for m in verifier_modifications
     )
     effective_ack = bool(ack_verifier_modified) and not workflow_modified
@@ -182,6 +200,7 @@ def run_check_suite(
         "verifiers_run": verifiers_run,
         "verifier_results": verifier_results,
         "verifier_modifications": verifier_modifications,
+        "test_changes": test_changes,
         "verifiers_skipped_reason": verifiers_skipped_reason,
     }
 
@@ -193,6 +212,72 @@ _TEST_FILENAME_RE = re.compile(
     r"(?:^tests?\.py$|^conftest\.py$|^test_[^/]+\.py$|_test\.(?:py|go|rs)$|[.-](?:e2e-)?(?:test|spec)\.[a-z0-9]+$|\.cy\.[a-z0-9]+$|(?:Test|Tests|Spec)\.(?:java|kt|scala|cs|swift)$)",
     re.IGNORECASE,
 )
+
+
+_TEST_ASSERT_RE = re.compile(
+    r"(?:\b(expect|assertEqual|assertTrue|assertFalse|assertRaises|assertIn|assertNotIn)\s*\(|\bassert\s+\S)"
+)
+
+
+def _count_assertion_lines(text: str) -> int:
+    return sum(1 for line in text.splitlines() if _TEST_ASSERT_RE.search(line))
+
+
+def _git_show_text(root: Path, ref: str, rel_path: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"{ref}:./{rel_path}"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError:
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def summarize_test_changes(
+    root: Path,
+    base_ref: str,
+    head_ref: str,
+    ignore_globs: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """List every changed test file with assertion-line counts before/after, so reviewers see test edits
+    even when no tests-not-weakened rule fires (semantic weakening is not detectable syntactically)."""
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--relative", "--no-renames", "--name-status", "-z", base_ref, head_ref],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return []
+    if proc.returncode != 0:
+        return []
+    parts = [x for x in proc.stdout.split("\0") if x]
+    changes: list[dict[str, Any]] = []
+    for i in range(0, len(parts) - 1, 2):
+        status, rel = parts[i][:1], parts[i + 1].replace("\\", "/")
+        if not _is_test_file(rel):
+            continue
+        if any(_glob_matches(rel, pat) for pat in _DEFAULT_TESTS_NOT_WEAKENED_IGNORE):
+            continue
+        if any(_glob_matches(rel, pat) for pat in (ignore_globs or [])):
+            continue
+        before = _git_show_text(root, base_ref, rel) if status != "A" else ""
+        after = _git_show_text(root, head_ref, rel) if status != "D" else ""
+        changes.append(
+            {
+                "path": rel,
+                "status": {"A": "added", "D": "deleted", "M": "modified"}.get(status, status),
+                "assertions_before": _count_assertion_lines(before or ""),
+                "assertions_after": _count_assertion_lines(after or ""),
+            }
+        )
+    return sorted(changes, key=lambda c: c["path"])
 
 
 def _is_test_file(rel_path: str) -> bool:
@@ -319,9 +404,7 @@ def check_tests_not_weakened(
         (re.compile(r'"strictNullChecks"\s*:\s*false\b'), "tsconfig strictness regression (strictNullChecks: false)"),
         (re.compile(r'"skipLibCheck"\s*:\s*true\b'), "tsconfig strictness regression (skipLibCheck: true)"),
     ]
-    assert_re = re.compile(
-        r"(?:\b(expect|assertEqual|assertTrue|assertFalse|assertRaises|assertIn|assertNotIn)\s*\(|\bassert\s+\S)"
-    )
+    assert_re = _TEST_ASSERT_RE
 
     for line in proc.stdout.splitlines():
         if line.startswith("--- a/"):

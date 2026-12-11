@@ -934,11 +934,58 @@ _EXACT_UNITTEST_RUNNER = (
 )
 
 
+_LOCAL_USES_RE = re.compile(r"""^\s*-?\s*uses:\s*['"]?\./([^'"\s#@]*)""")
+
+
+def discover_local_action_dirs(root: Path) -> list[str]:
+    """Return repo-relative dirs of local actions referenced as `uses: ./<dir>` by workflows or other local actions.
+
+    Root (`uses: ./`) and `.github/` paths are excluded because they are already protected as workflow files.
+    """
+    dirs: set[str] = set()
+    scan: list[Path] = []
+    gh = root / ".github"
+    for sub in ("workflows", "actions"):
+        base = gh / sub
+        if base.is_dir() and not base.is_symlink():
+            for fp in sorted(base.rglob("*")):
+                if fp.is_file() and not fp.is_symlink() and fp.suffix.lower() in {".yml", ".yaml"}:
+                    scan.append(fp)
+    queue = list(scan)
+    visited: set[Path] = set()
+    while queue:
+        fp = queue.pop(0)
+        if fp in visited:
+            continue
+        visited.add(fp)
+        try:
+            text = fp.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in text.splitlines():
+            m = _LOCAL_USES_RE.match(line)
+            if not m:
+                continue
+            rel = _strip_dot_slash(m.group(1).replace("\\", "/")).strip("/")
+            if not rel or rel == "." or rel.startswith(".github/") or ".." in rel.split("/"):
+                continue
+            if rel not in dirs:
+                dirs.add(rel)
+                for name in ("action.yml", "action.yaml"):
+                    nested = root / rel / name
+                    if nested.is_file() and not nested.is_symlink():
+                        queue.append(nested)
+    return sorted(dirs)
+
+
 def detect_verifier_modifications(
     invariants: dict[str, dict[str, Any]],
     changeset: dict[str, Any] | None,
+    verifier_path_globs: list[str] | None = None,
+    local_action_dirs: list[str] | None = None,
 ) -> list[dict[str, str]]:
-    """Detect changes to invariant contracts, bound verify targets, or verify_deps files in a changeset."""
+    """Detect changes to invariant contracts, bound verify targets, verify_deps files, declared
+    `verifier_paths`, workflows/actions, and local actions referenced via `uses: ./<dir>` in a changeset."""
     if not changeset:
         return []
     changed = [_strip_dot_slash(p.replace("\\", "/")) for p in changeset.get("all_changed", []) if p]
@@ -970,7 +1017,7 @@ def detect_verifier_modifications(
     }
 
     for rel in sorted(set(changed)):
-        if rel == ".batten/config.json":
+        if rel in {".batten/config.json", ".batten/audit-baseline.json"}:
             _add("", rel, "batten_config")
         if (
             rel in _PROTECTED_HOOK_FILES
@@ -978,6 +1025,14 @@ def detect_verifier_modifications(
             or rel.startswith(".github/actions/")
         ):
             _add("", rel, "workflow_or_hooks")
+        for adir in local_action_dirs or []:
+            if rel == adir or rel.startswith(adir.rstrip("/") + "/"):
+                _add("", rel, "local_action")
+                break
+        for glob in verifier_path_globs or []:
+            if _glob_matches(rel, glob):
+                _add("", rel, "verifier_path")
+                break
         matched_contract = False
         for inv in invariants.values():
             if rel == _strip_dot_slash(inv["file"]):

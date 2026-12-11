@@ -20,6 +20,7 @@ ALLOWED_CONFIG_KEYS = {
     "tests_not_weakened_ignore",
     "risk_tier_overrides",
     "fail_on_verifier_modified",
+    "verifier_paths",
     "shell_guard",
     "roles",
 }
@@ -168,6 +169,7 @@ def load_batten_config(root: Path) -> tuple[dict[str, Any], list[str]]:
         "tests_not_weakened_ignore": [],
         "risk_tier_overrides": {},
         "fail_on_verifier_modified": False,
+        "verifier_paths": [],
         "shell_guard": {"presets": [], "deny": []},
         "roles": {},
     }
@@ -249,6 +251,13 @@ def load_batten_config(root: Path) -> tuple[dict[str, Any], list[str]]:
             errors.append(f".batten/config.json: 'fail_on_verifier_modified' must be a boolean (got {fvm!r})")
         else:
             config["fail_on_verifier_modified"] = fvm
+
+    if "verifier_paths" in raw:
+        vp = raw["verifier_paths"]
+        if not isinstance(vp, list) or not all(isinstance(x, str) and x.strip() for x in vp):
+            errors.append(".batten/config.json: 'verifier_paths' must be a list of non-empty glob strings")
+        else:
+            config["verifier_paths"] = list(dict.fromkeys(x.strip() for x in vp))
 
     if "shell_guard" in raw:
         config["shell_guard"] = _validate_shell_guard_config(raw["shell_guard"], errors)
