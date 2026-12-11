@@ -16,7 +16,7 @@ VALID_PHASES = {"pre_shell", "pre_write", "post_edit", "pre_stop", "git_pre_comm
 VALID_TARGETS = {"claude", "codex", "gemini", "cursor", "copilot", "windsurf", "kiro", "git"}
 
 DANGEROUS_SHELL_RE = re.compile(
-    r"(\b(?:(?:ba|z|da|k)?sh|source|\.)\s+<\(\s*(?:curl|wget)\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|\n]*--force-reset)\b)",
+    r"((?:\b(?:ba|z|da|k)?sh|\bsource|(?:^|[\s;|&(])\.)\s+<\(\s*(?:curl|wget)\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|\n]*--force-reset)\b)",
     re.IGNORECASE,
 )
 _RM_EXACT_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "~/*", ".", "./", "./*", ".*", "*", "*/", "..", ".git", "./.git"}

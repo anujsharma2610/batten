@@ -3020,7 +3020,7 @@ VALID_PHASES = {"pre_shell", "pre_write", "post_edit", "pre_stop", "git_pre_comm
 VALID_TARGETS = {"claude", "codex", "gemini", "cursor", "copilot", "windsurf", "kiro", "git"}
 
 DANGEROUS_SHELL_RE = re.compile(
-    r"(\b(?:(?:ba|z|da|k)?sh|source|\.)\s+<\(\s*(?:curl|wget)\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|\n]*--force-reset)\b)",
+    r"((?:\b(?:ba|z|da|k)?sh|\bsource|(?:^|[\s;|&(])\.)\s+<\(\s*(?:curl|wget)\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|\n]*--force-reset)\b)",
     re.IGNORECASE,
 )
 _RM_EXACT_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "~/*", ".", "./", "./*", ".*", "*", "*/", "..", ".git", "./.git"}
@@ -4337,14 +4337,21 @@ def run_check_suite(
     if norm_err:
         diff_gate_err = norm_err
         errors.append(norm_err)
-    elif norm_diff is not None:
+    base_cfg: dict[str, Any] = {}
+    if norm_diff is not None:
         changeset, diff_err = resolve_git_changeset(root, norm_diff)
         if diff_err:
             diff_gate_err = diff_err
             errors.append(diff_err)
         else:
             preloaded_changeset = changeset
-            base_ignore = _load_base_tests_not_weakened_ignore(root, changeset["merge_base_sha"])
+            base_cfg = _load_base_batten_config(root, changeset["merge_base_sha"])
+            raw_base_ignore = base_cfg.get("tests_not_weakened_ignore")
+            base_ignore = (
+                [item.strip() for item in raw_base_ignore if isinstance(item, str) and item.strip()]
+                if isinstance(raw_base_ignore, list)
+                else []
+            )
             skipped_by_ignore: list[str] = []
             errors.extend(
                 check_tests_not_weakened(
@@ -4384,10 +4391,11 @@ def run_check_suite(
                 errors.extend(v_errs)
 
     verifier_modifications = detect_verifier_modifications(invariants, preloaded_changeset)
+    fail_on_vm = bool(base_cfg.get("fail_on_verifier_modified") is True) or bool(cfg.get("fail_on_verifier_modified"))
     for mod in verifier_modifications:
         inv_part = f" for invariant '{mod['invariant_id']}'" if mod["invariant_id"] else ""
         msg = f"{mod['path']}: verifier-modified ({mod['kind']}){inv_part} — requires independent review"
-        if cfg.get("fail_on_verifier_modified"):
+        if fail_on_vm:
             errors.append(msg)
         else:
             warnings.append(msg)
@@ -4444,10 +4452,10 @@ _DEFAULT_TESTS_NOT_WEAKENED_IGNORE = (
 )
 
 
-def _load_base_tests_not_weakened_ignore(root: Path, base_ref: str) -> list[str]:
-    """Read tests_not_weakened_ignore from base_ref so a PR cannot self-disable test-weakening checks."""
+def _load_base_batten_config(root: Path, base_ref: str) -> dict[str, Any]:
+    """Read .batten/config.json from base_ref so a PR cannot self-disable security/anti-tamper settings."""
     if not base_ref:
-        return []
+        return {}
     rel_prefix = ""
     try:
         p_prefix = subprocess.run(
@@ -4459,7 +4467,7 @@ def _load_base_tests_not_weakened_ignore(root: Path, base_ref: str) -> list[str]
         if p_prefix.returncode == 0:
             rel_prefix = p_prefix.stdout.strip()
     except OSError:
-        return []
+        return {}
     cfg_git_path = f"{rel_prefix}.batten/config.json"
     try:
         proc = subprocess.run(
@@ -4469,19 +4477,14 @@ def _load_base_tests_not_weakened_ignore(root: Path, base_ref: str) -> list[str]
             text=True,
         )
     except OSError:
-        return []
+        return {}
     if proc.returncode != 0 or not proc.stdout.strip():
-        return []
+        return {}
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return []
-    if not isinstance(data, dict):
-        return []
-    raw = data.get("tests_not_weakened_ignore")
-    if not isinstance(raw, list):
-        return []
-    return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def check_tests_not_weakened(
@@ -4938,7 +4941,7 @@ SENSITIVE_PATTERNS = [
     (
         "BATTEN-SEC-001",
         re.compile(
-            r"(?:(?:curl|wget)\s+[^|\n]+\|\s*(?:(?:sudo|env)(?:\s+-[A-Za-z0-9]+)*\s+)?(?:(?:/usr)?/bin/)?(?:ba|z|da|k)?sh\b|\b(?:(?:ba|z|da|k)?sh|source|\.)\s+<\(\s*(?:curl|wget)\b)",
+            r"(?:(?:curl|wget)\s+[^|\n]+\|\s*(?:(?:sudo|env)(?:\s+-[A-Za-z0-9]+)*\s+)?(?:(?:/usr)?/bin/)?(?:ba|z|da|k)?sh\b|(?:\b(?:ba|z|da|k)?sh|\bsource|(?:^|[\s;|&(])\.)\s+<\(\s*(?:curl|wget)\b)",
             re.IGNORECASE,
         ),
         "remote pipe-to-shell execution",

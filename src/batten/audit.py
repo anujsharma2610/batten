@@ -229,7 +229,7 @@ SENSITIVE_PATTERNS = [
     (
         "BATTEN-SEC-001",
         re.compile(
-            r"(?:(?:curl|wget)\s+[^|\n]+\|\s*(?:(?:sudo|env)(?:\s+-[A-Za-z0-9]+)*\s+)?(?:(?:/usr)?/bin/)?(?:ba|z|da|k)?sh\b|\b(?:(?:ba|z|da|k)?sh|source|\.)\s+<\(\s*(?:curl|wget)\b)",
+            r"(?:(?:curl|wget)\s+[^|\n]+\|\s*(?:(?:sudo|env)(?:\s+-[A-Za-z0-9]+)*\s+)?(?:(?:/usr)?/bin/)?(?:ba|z|da|k)?sh\b|(?:\b(?:ba|z|da|k)?sh|\bsource|(?:^|[\s;|&(])\.)\s+<\(\s*(?:curl|wget)\b)",
             re.IGNORECASE,
         ),
         "remote pipe-to-shell execution",
