@@ -7,9 +7,11 @@ from pathlib import Path
 
 MODULE_ORDER = [
     "config.py",
+    "findings.py",
     "context.py",
     "llp_design.py",
     "intent.py",
+    "rules.py",
     "skills.py",
     "pack.py",
     "hooks.py",

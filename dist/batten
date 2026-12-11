@@ -17,21 +17,34 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 # === module: config.py ===
-"""Lean repository budget configuration (.batten/config.json)."""
+"""Lean repository configuration (.batten/config.json)."""
 
 
 DEFAULT_MAX_ACTIVE_SKILLS = 25
 DEFAULT_MAX_SKILL_META_CHARS = 8_000
-ALLOWED_CONFIG_KEYS = {"max_active_skills", "max_skill_meta_chars"}
+SUPPORTED_RULE_TARGETS = ("cursor", "claude", "copilot", "kiro")
+ALLOWED_RISK_TIERS = ("critical", "high", "low")
+ALLOWED_CONFIG_KEYS = {
+    "max_active_skills",
+    "max_skill_meta_chars",
+    "rule_targets",
+    "tests_not_weakened_ignore",
+    "risk_tier_overrides",
+    "fail_on_verifier_modified",
+}
 
 
-def load_batten_config(root: Path) -> tuple[dict[str, int], list[str]]:
-    """Load optional .batten/config.json numeric budget overrides with strict validation."""
-    defaults: dict[str, int] = {
+def load_batten_config(root: Path) -> tuple[dict[str, Any], list[str]]:
+    """Load optional .batten/config.json settings with strict key and type validation."""
+    defaults: dict[str, Any] = {
         "max_active_skills": DEFAULT_MAX_ACTIVE_SKILLS,
         "max_skill_meta_chars": DEFAULT_MAX_SKILL_META_CHARS,
+        "rule_targets": [],
+        "tests_not_weakened_ignore": [],
+        "risk_tier_overrides": {},
+        "fail_on_verifier_modified": False,
     }
     batten_dir = root / ".batten"
     cfg_path = batten_dir / "config.json"
@@ -56,7 +69,7 @@ def load_batten_config(root: Path) -> tuple[dict[str, int], list[str]]:
         )
 
     config = dict(defaults)
-    for key in sorted(ALLOWED_CONFIG_KEYS):
+    for key in ("max_active_skills", "max_skill_meta_chars"):
         if key not in raw:
             continue
         val = raw[key]
@@ -64,7 +77,176 @@ def load_batten_config(root: Path) -> tuple[dict[str, int], list[str]]:
             errors.append(f".batten/config.json: '{key}' must be a positive integer (got {val!r})")
         else:
             config[key] = val
+
+    if "rule_targets" in raw:
+        rt = raw["rule_targets"]
+        if not isinstance(rt, list) or not all(isinstance(x, str) for x in rt):
+            errors.append(".batten/config.json: 'rule_targets' must be a list of strings")
+        else:
+            bad_rt = sorted(set(rt) - set(SUPPORTED_RULE_TARGETS))
+            if bad_rt:
+                errors.append(
+                    f".batten/config.json: unknown 'rule_targets' {bad_rt} (allowed: {list(SUPPORTED_RULE_TARGETS)})"
+                )
+            else:
+                config["rule_targets"] = list(dict.fromkeys(rt))
+
+    if "tests_not_weakened_ignore" in raw:
+        ig = raw["tests_not_weakened_ignore"]
+        if not isinstance(ig, list) or not all(isinstance(x, str) and x.strip() for x in ig):
+            errors.append(".batten/config.json: 'tests_not_weakened_ignore' must be a list of non-empty glob strings")
+        else:
+            config["tests_not_weakened_ignore"] = [x.strip() for x in ig]
+
+    if "risk_tier_overrides" in raw:
+        rto = raw["risk_tier_overrides"]
+        if not isinstance(rto, dict):
+            errors.append(".batten/config.json: 'risk_tier_overrides' must be a JSON object")
+        else:
+            bad_tiers = sorted(set(rto.keys()) - set(ALLOWED_RISK_TIERS))
+            if bad_tiers:
+                errors.append(
+                    f".batten/config.json: unknown 'risk_tier_overrides' tier(s) {bad_tiers} (allowed: {list(ALLOWED_RISK_TIERS)})"
+                )
+            cleaned_rto: dict[str, list[str]] = {}
+            for tier, pats in rto.items():
+                if tier not in ALLOWED_RISK_TIERS:
+                    continue
+                if not isinstance(pats, list) or not all(isinstance(p, str) and p.strip() for p in pats):
+                    errors.append(f".batten/config.json: 'risk_tier_overrides.{tier}' must be a list of non-empty strings")
+                else:
+                    cleaned_rto[tier] = [p.strip() for p in pats]
+            config["risk_tier_overrides"] = cleaned_rto
+
+    if "fail_on_verifier_modified" in raw:
+        fvm = raw["fail_on_verifier_modified"]
+        if not isinstance(fvm, bool):
+            errors.append(f".batten/config.json: 'fail_on_verifier_modified' must be a boolean (got {fvm!r})")
+        else:
+            config["fail_on_verifier_modified"] = fvm
+
     return config, errors
+
+# === module: findings.py ===
+"""Typed structured findings and per-verifier execution records shared by check, audit, and doctor."""
+
+
+_FILE_LINE_MSG_RE = re.compile(r"^([^/\s:][^:]*?):(\d+):\s*(.+)$")
+_FILE_MSG_RE = re.compile(r"^([^/\s:][^:/]*(?:/[^\s:]+)+):\s*(.+)$")
+_INV_MSG_RE = re.compile(r"^invariant\s+([a-z0-9-]+(?:\.[a-z0-9-]+)+):\s*(.+)$")
+
+
+def make_finding(
+    code: str,
+    message: str,
+    *,
+    severity: str = "error",
+    category: str = "check",
+    path: str = "",
+    line: int | None = None,
+    invariant_id: str = "",
+    hint: str = "",
+) -> dict[str, Any]:
+    """Create a normalized, JSON-serializable finding dict."""
+    item: dict[str, Any] = {
+        "code": code,
+        "severity": severity,
+        "category": category,
+        "message": message,
+    }
+    if path:
+        item["path"] = path
+    if line is not None and line > 0:
+        item["line"] = line
+    if invariant_id:
+        item["invariant_id"] = invariant_id
+    if hint:
+        item["hint"] = hint
+    return item
+
+
+def make_verifier_result(
+    invariant_id: str,
+    target: str,
+    status: str,
+    *,
+    exit_code: int | None = None,
+    duration_ms: int = 0,
+    excerpt: str = "",
+    cwd: str = "",
+) -> dict[str, Any]:
+    """Create a per-verifier execution record for structured `batten check --verify-invariants --json` output."""
+    rec: dict[str, Any] = {
+        "invariant_id": invariant_id,
+        "target": target,
+        "status": status,
+        "duration_ms": duration_ms,
+    }
+    if exit_code is not None:
+        rec["exit_code"] = exit_code
+    if cwd:
+        rec["cwd"] = cwd
+    if excerpt:
+        rec["excerpt"] = excerpt
+    return rec
+
+
+def classify_message_finding(
+    message: str,
+    *,
+    category: str = "check",
+    severity: str = "error",
+    default_code: str = "check.error",
+) -> dict[str, Any]:
+    """Convert a legacy check/note string into a structured Finding while preserving the full message."""
+    first_line = message.splitlines()[0] if message else ""
+    path = ""
+    line: int | None = None
+    invariant_id = ""
+    code = default_code
+
+    m_inv = _INV_MSG_RE.match(first_line)
+    if m_inv:
+        invariant_id = m_inv.group(1)
+        code = "invariant.verifier_failed" if severity == "error" else "invariant.note"
+    else:
+        m_fl = _FILE_LINE_MSG_RE.match(first_line)
+        if m_fl:
+            path = m_fl.group(1)
+            line = int(m_fl.group(2))
+        else:
+            m_f = _FILE_MSG_RE.match(first_line)
+            if m_f:
+                path = m_f.group(1)
+
+    low = first_line.lower()
+    if code == default_code:
+        if "verifier-modified" in low:
+            code = "invariant.verifier_modified"
+        elif "closed-inventory" in low or "skill-policy.json" in low or "skills-lock.json" in low:
+            code = "skills.policy"
+        elif "tests-not-weakened" in low or "suppression added" in low or ".skip/.only" in low or "pytest skip" in low:
+            code = "verify.tests_not_weakened"
+        elif "scoped rule" in low or "compiled rule" in low:
+            code = "rules.drift"
+        elif "applies_to" in low or "@batten" in low or "superseded_by" in low or "verify_deps" in low:
+            code = "invariant.contract"
+        elif "agents.md" in low or "agents.src.md" in low:
+            code = "context.drift"
+        elif "invalid --diff" in low or "git diff" in low:
+            code = "git.diff"
+        elif ".batten/config.json" in low:
+            code = "config.invalid"
+
+    return make_finding(
+        code,
+        message,
+        severity=severity,
+        category=category,
+        path=path,
+        line=line,
+        invariant_id=invariant_id,
+    )
 
 # === module: context.py ===
 """Part 1: Dual-projection AGENTS.src.md -> AGENTS.md, rationale comments & harness shedding."""
@@ -443,6 +625,14 @@ def _build_fence_mask(lines: list[str]) -> list[bool]:
     return mask
 
 
+def _unquote_yaml_scalar(val: str) -> str:
+    """Strip outer matching YAML quotes without mangling unquoted values that end with a quote (e.g. cmd: ... -c "ok")."""
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1]
+    return s
+
+
 def _parse_intent_frontmatter(md_path: Path) -> tuple[dict[str, Any] | None, str, list[str]]:
     """Parse YAML frontmatter supporting inline lists and multiline '- item' lists."""
     text = normalize_text(md_path.read_text(encoding="utf-8"))
@@ -466,7 +656,7 @@ def _parse_intent_frontmatter(md_path: Path) -> tuple[dict[str, Any] | None, str
             continue
         stripped = raw.lstrip()
         if stripped.startswith("- ") and list_key is not None:
-            fm.setdefault(list_key, []).append(stripped[2:].strip().strip("\"'"))
+            fm.setdefault(list_key, []).append(_unquote_yaml_scalar(stripped[2:]))
             continue
         list_key = None
         if ":" not in raw:
@@ -483,9 +673,9 @@ def _parse_intent_frontmatter(md_path: Path) -> tuple[dict[str, Any] | None, str
             list_key = k
         elif v.startswith("[") and v.endswith("]"):
             inner = v[1:-1].strip()
-            fm[k] = [item.strip().strip("\"'") for item in inner.split(",") if item.strip()] if inner else []
+            fm[k] = [_unquote_yaml_scalar(item) for item in inner.split(",") if item.strip()] if inner else []
         else:
-            fm[k] = v.strip("\"'")
+            fm[k] = _unquote_yaml_scalar(v)
 
     body = "\n".join(lines[end_idx + 1 :]).strip()
     return fm, body, errors
@@ -604,6 +794,7 @@ def load_invariants(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
         status = str(fm.get("status", "")).lower()
         applies_to = fm.get("applies_to", [])
         verify_list = fm.get("verify", [])
+        verify_deps = fm.get("verify_deps", [])
         verify_cwd = str(fm.get("verify_cwd", "") or "").strip()
         superseded_by = str(fm.get("superseded_by", "") or "")
 
@@ -620,6 +811,9 @@ def load_invariants(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
         if not isinstance(verify_list, list):
             errors.append(f"{rel}: 'verify' must be a list of executable test/sensor targets")
             verify_list = []
+        if not isinstance(verify_deps, list):
+            errors.append(f"{rel}: 'verify_deps' must be a list of repo-relative file paths or globs")
+            verify_deps = []
         if status == "active":
             if _has_bare_inferred(body):
                 errors.append(f"{rel}: '[inferred]' claim forbidden in active invariant")
@@ -644,6 +838,7 @@ def load_invariants(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
             "status": status,
             "applies_to": applies_to if isinstance(applies_to, list) else [],
             "verify": verify_list,
+            "verify_deps": verify_deps,
             "verify_cwd": verify_cwd,
             "superseded_by": superseded_by,
             "anchors": sorted(_extract_heading_slugs(body)),
@@ -914,6 +1109,13 @@ def check_invariants(
             if err:
                 errors.append(err)
 
+        for dep in inv.get("verify_deps", []):
+            dep_clean = str(dep).strip()
+            if not dep_clean or Path(dep_clean).is_absolute() or ".." in Path(dep_clean).parts:
+                errors.append(f"{inv['file']}: verify_deps entry '{dep}' must be a repo-relative path or glob")
+                continue
+            unmatched_globs.append((inv, f"verify_deps:{dep_clean}", _glob_to_regex(dep_clean)))
+
         for g in inv["applies_to"]:
             unmatched_globs.append((inv, g, _glob_to_regex(g)))
 
@@ -978,9 +1180,15 @@ def check_invariants(
                 )
 
     for inv, g, _ in unmatched_globs:
-        errors.append(
-            f"{inv['file']}: active invariant '{inv['id']}' applies_to glob '{g}' matches 0 files in repo. Fix: update applies_to globs or deprecate/supersede the invariant."
-        )
+        if g.startswith("verify_deps:"):
+            dep_pat = g[len("verify_deps:") :]
+            errors.append(
+                f"{inv['file']}: active invariant '{inv['id']}' verify_deps '{dep_pat}' matches 0 files in repo. Fix: update verify_deps or restore the verifier file."
+            )
+        else:
+            errors.append(
+                f"{inv['file']}: active invariant '{inv['id']}' applies_to glob '{g}' matches 0 files in repo. Fix: update applies_to globs or deprecate/supersede the invariant."
+            )
 
     return errors
 
@@ -1240,6 +1448,9 @@ def resolve_context_invariants(
             if any(_glob_matches(norm_rel, g) for g in inv["applies_to"]):
                 matched_ids.add(inv["id"])
                 continue
+            if any(_glob_matches(norm_rel, d) for d in inv.get("verify_deps", [])):
+                matched_ids.add(inv["id"])
+                continue
             for v in inv["verify"]:
                 if not v.startswith("cmd:") and _strip_dot_slash(v.split("::", 1)[0]) == norm_rel:
                     matched_ids.add(inv["id"])
@@ -1297,20 +1508,56 @@ _EXACT_UNITTEST_RUNNER = (
 )
 
 
-def run_bound_invariant_verifiers_detailed(
+def detect_verifier_modifications(
+    invariants: dict[str, dict[str, Any]],
+    changeset: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """Detect changes to invariant contracts, bound verify targets, or verify_deps files in a changeset."""
+    if not changeset:
+        return []
+    changed = [_strip_dot_slash(p.replace("\\", "/")) for p in changeset.get("all_changed", []) if p]
+    if not changed:
+        return []
+    mods: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(inv_id: str, path: str, kind: str) -> None:
+        key = (inv_id, path, kind)
+        if key not in seen:
+            seen.add(key)
+            mods.append({"invariant_id": inv_id, "path": path, "kind": kind})
+
+    for rel in sorted(set(changed)):
+        matched_contract = False
+        for inv in invariants.values():
+            if rel == _strip_dot_slash(inv["file"]):
+                _add(inv["id"], rel, "invariant_contract")
+                matched_contract = True
+            for v in inv.get("verify", []):
+                if not v.startswith("cmd:") and _strip_dot_slash(v.split("::", 1)[0]) == rel:
+                    _add(inv["id"], rel, "verify_target")
+            for dep in inv.get("verify_deps", []):
+                if _glob_matches(rel, str(dep)):
+                    _add(inv["id"], rel, "verify_dep")
+        if not matched_contract and rel.startswith("batten/invariants/"):
+            _add("", rel, "invariant_contract")
+    return mods
+
+
+def run_bound_invariant_verifiers_report(
     root: Path,
     paths: list[str] | None = None,
     diff_ref: str | None = None,
     preloaded_invariants: dict[str, dict[str, Any]] | None = None,
     preloaded_changeset: dict[str, Any] | None = None,
-) -> tuple[list[str], int]:
-    """Execute bound verify: targets serially with BATTEN_CHANGESET_FILE and normalized timeout/spawn errors."""
+) -> tuple[list[str], int, list[dict[str, Any]]]:
+    """Execute bound verify: targets serially and return (errors, verifiers_run, verifier_results)."""
     if preloaded_changeset is not None:
         changeset = preloaded_changeset
     else:
         changeset, cs_err = resolve_git_changeset(root, diff_ref)
         if cs_err:
-            return [cs_err], 0
+            return [cs_err], 0, []
     _, matched = resolve_context_invariants(
         root,
         paths=paths,
@@ -1319,6 +1566,7 @@ def run_bound_invariant_verifiers_detailed(
         preloaded_changeset=changeset,
     )
     errors: list[str] = []
+    results: list[dict[str, Any]] = []
     seen_targets: set[tuple[str, str]] = set()
     verifiers_run = 0
     changeset_file: Path | None = None
@@ -1340,14 +1588,17 @@ def run_bound_invariant_verifiers_detailed(
             if changeset.get("head_sha"):
                 run_env["BATTEN_HEAD_SHA"] = str(changeset["head_sha"])
         except OSError as exc:
-            return [f"failed to write BATTEN_CHANGESET_FILE: {exc}"], 0
+            return [f"failed to write BATTEN_CHANGESET_FILE: {exc}"], 0, []
 
     try:
         for inv in matched:
             run_cwd, cwd_err = _validate_verify_cwd(root, inv["file"], inv.get("verify_cwd", ""))
             if cwd_err or run_cwd is None:
-                errors.append(cwd_err or f"{inv['file']}: invalid verify_cwd")
+                msg = cwd_err or f"{inv['file']}: invalid verify_cwd"
+                errors.append(msg)
+                results.append(make_verifier_result(inv["id"], inv.get("verify_cwd", ""), "error", excerpt=msg))
                 continue
+            cwd_label = inv.get("verify_cwd", "")
             for target in inv["verify"]:
                 dedup_key = (str(run_cwd), target)
                 if dedup_key in seen_targets:
@@ -1356,6 +1607,7 @@ def run_bound_invariant_verifiers_detailed(
                 if target.startswith("cmd:"):
                     cmd_str = target[4:].strip()
                     verifiers_run += 1
+                    t0 = time.monotonic()
                     try:
                         proc = subprocess.run(
                             cmd_str,
@@ -1367,41 +1619,60 @@ def run_bound_invariant_verifiers_detailed(
                             timeout=180,
                         )
                     except subprocess.TimeoutExpired:
-                        errors.append(f"invariant {inv['id']}: verify command timed out after 180s [{cmd_str}]")
+                        dur_ms = int((time.monotonic() - t0) * 1000)
+                        msg = f"invariant {inv['id']}: verify command timed out after 180s [{cmd_str}]"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "timeout", duration_ms=dur_ms, excerpt=msg, cwd=cwd_label))
                         continue
                     except OSError as exc:
-                        errors.append(f"invariant {inv['id']}: failed to launch verify command ({exc}) [{cmd_str}]")
+                        dur_ms = int((time.monotonic() - t0) * 1000)
+                        msg = f"invariant {inv['id']}: failed to launch verify command ({exc}) [{cmd_str}]"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "error", duration_ms=dur_ms, excerpt=msg, cwd=cwd_label))
                         continue
+                    dur_ms = int((time.monotonic() - t0) * 1000)
                     if proc.returncode != 0:
                         excerpt = _format_failure_excerpt(proc.stdout or "", proc.stderr or "")
-                        cwd_note = f" in {inv['verify_cwd']}" if inv.get("verify_cwd") else ""
+                        cwd_note = f" in {cwd_label}" if cwd_label else ""
                         msg = f"invariant {inv['id']}: verify command failed (exit {proc.returncode}) [{cmd_str}{cwd_note}]"
                         if excerpt:
                             msg += f"\n{excerpt}"
                         errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "fail", exit_code=proc.returncode, duration_ms=dur_ms, excerpt=excerpt, cwd=cwd_label))
+                    else:
+                        results.append(make_verifier_result(inv["id"], target, "pass", exit_code=0, duration_ms=dur_ms, cwd=cwd_label))
                 elif "::" in target and target.split("::", 1)[0].endswith(".py"):
                     file_part, test_name = target.split("::", 1)
                     fp = root / file_part
                     if not fp.is_file():
-                        errors.append(f"invariant {inv['id']}: bound test file not found '{file_part}'")
+                        msg = f"invariant {inv['id']}: bound test file not found '{file_part}'"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "error", excerpt=msg, cwd=cwd_label))
                         continue
                     matches, parse_err = _resolve_python_unittest_targets(fp, test_name)
                     if parse_err:
-                        errors.append(f"invariant {inv['id']}: {parse_err}")
+                        msg = f"invariant {inv['id']}: {parse_err}"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "error", excerpt=msg, cwd=cwd_label))
                         continue
                     if not matches:
-                        errors.append(f"invariant {inv['id']}: bound test symbol '{test_name}' not found in '{file_part}'")
+                        msg = f"invariant {inv['id']}: bound test symbol '{test_name}' not found in '{file_part}'"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "error", excerpt=msg, cwd=cwd_label))
                         continue
                     if len(matches) > 1:
-                        errors.append(
+                        msg = (
                             f"invariant {inv['id']}: ambiguous bound test symbol '{test_name}' in '{file_part}' "
                             f"(matches {matches}; qualify as ClassName.method)"
                         )
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "error", excerpt=msg, cwd=cwd_label))
                         continue
                     exact_id = matches[0]
                     cmd_list = [sys.executable, "-c", _EXACT_UNITTEST_RUNNER, str(fp), exact_id, str(root)]
                     cmd_display = f"{sys.executable} -m unittest {exact_id} ({file_part})"
                     verifiers_run += 1
+                    t0 = time.monotonic()
                     try:
                         proc = subprocess.run(
                             cmd_list,
@@ -1412,11 +1683,18 @@ def run_bound_invariant_verifiers_detailed(
                             timeout=180,
                         )
                     except subprocess.TimeoutExpired:
-                        errors.append(f"invariant {inv['id']}: bound test '{target}' timed out after 180s [{cmd_display}]")
+                        dur_ms = int((time.monotonic() - t0) * 1000)
+                        msg = f"invariant {inv['id']}: bound test '{target}' timed out after 180s [{cmd_display}]"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "timeout", duration_ms=dur_ms, excerpt=msg, cwd=cwd_label))
                         continue
                     except OSError as exc:
-                        errors.append(f"invariant {inv['id']}: failed to launch bound test '{target}' ({exc})")
+                        dur_ms = int((time.monotonic() - t0) * 1000)
+                        msg = f"invariant {inv['id']}: failed to launch bound test '{target}' ({exc})"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "error", duration_ms=dur_ms, excerpt=msg, cwd=cwd_label))
                         continue
+                    dur_ms = int((time.monotonic() - t0) * 1000)
                     stderr = proc.stderr or ""
                     stdout = proc.stdout or ""
                     if re.search(r"\b(skipped|expected failures|unexpected successes)=", stderr):
@@ -1428,22 +1706,46 @@ def run_bound_invariant_verifiers_detailed(
                         if excerpt:
                             msg += f"\n{excerpt}"
                         errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "fail", exit_code=proc.returncode, duration_ms=dur_ms, excerpt=excerpt, cwd=cwd_label))
                     elif proc.returncode != 0 or "Ran 0 tests" in stderr:
                         excerpt = _format_failure_excerpt(stdout, stderr)
                         msg = f"invariant {inv['id']}: bound test '{target}' failed or ran 0 tests [{cmd_display}]"
                         if excerpt:
                             msg += f"\n{excerpt}"
                         errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "fail", exit_code=proc.returncode, duration_ms=dur_ms, excerpt=excerpt, cwd=cwd_label))
+                    else:
+                        results.append(make_verifier_result(inv["id"], target, "pass", exit_code=0, duration_ms=dur_ms, cwd=cwd_label))
                 else:
-                    errors.append(
+                    msg = (
                         f"invariant {inv['id']}: bound verify target '{target}' is not executable (use 'tests/file.py::test_name' or 'cmd: <command>')"
                     )
+                    errors.append(msg)
+                    results.append(make_verifier_result(inv["id"], target, "error", excerpt=msg, cwd=cwd_label))
     finally:
         if changeset_file is not None:
             try:
                 changeset_file.unlink(missing_ok=True)
             except OSError:
                 pass
+    return errors, verifiers_run, results
+
+
+def run_bound_invariant_verifiers_detailed(
+    root: Path,
+    paths: list[str] | None = None,
+    diff_ref: str | None = None,
+    preloaded_invariants: dict[str, dict[str, Any]] | None = None,
+    preloaded_changeset: dict[str, Any] | None = None,
+) -> tuple[list[str], int]:
+    """Execute bound verify: targets serially with BATTEN_CHANGESET_FILE and normalized timeout/spawn errors."""
+    errors, verifiers_run, _ = run_bound_invariant_verifiers_report(
+        root,
+        paths=paths,
+        diff_ref=diff_ref,
+        preloaded_invariants=preloaded_invariants,
+        preloaded_changeset=preloaded_changeset,
+    )
     return errors, verifiers_run
 
 
@@ -1453,7 +1755,7 @@ def run_bound_invariant_verifiers(
     diff_ref: str | None = None,
 ) -> list[str]:
     """Execute bound verify: tests/commands for all matching active invariants (fails on skipped or non-executable targets)."""
-    errors, _ = run_bound_invariant_verifiers_detailed(root, paths=paths, diff_ref=diff_ref)
+    errors, _, _ = run_bound_invariant_verifiers_report(root, paths=paths, diff_ref=diff_ref)
     return errors
 
 
@@ -1569,6 +1871,223 @@ def format_context_markdown(paths: list[str], invariants: list[dict[str, Any]]) 
         lines.append(f"- **Verify:** {', '.join(f'`{v}`' for v in inv['verify'])}")
         lines.append("")
     return "\n".join(lines).rstrip()
+
+# === module: rules.py ===
+"""Part 1d: Compile active batten/invariants/*.md into native path-scoped rules (Cursor, Claude, Copilot, Kiro)."""
+
+
+
+GENERATED_RULE_MARKER = "Generated by batten compile from"
+
+_RULE_TARGET_DIRS: dict[str, tuple[str, str]] = {
+    "cursor": (".cursor/rules", ".mdc"),
+    "claude": (".claude/rules", ".md"),
+    "copilot": (".github/instructions", ".instructions.md"),
+    "kiro": (".kiro/steering", ".md"),
+}
+
+
+def _invariant_rule_slug(inv_id: str) -> str:
+    return "batten-" + inv_id.replace(".", "-")
+
+
+def _render_rule_body(inv: dict[str, Any]) -> str:
+    header = f"<!-- {GENERATED_RULE_MARKER} {inv['file']} — do not edit directly -->"
+    lines = [header, "", f"# Invariant: `{inv['id']}`", ""]
+    if inv.get("summary"):
+        lines.extend([inv["summary"], ""])
+    lines.append("## Applies to")
+    for g in inv.get("applies_to", []):
+        lines.append(f"- `{g}`")
+    if inv.get("verify_deps"):
+        lines.extend(["", "## Verifier dependencies"])
+        for d in inv["verify_deps"]:
+            lines.append(f"- `{d}`")
+    if inv.get("verify"):
+        lines.extend(["", "## Verification"])
+        for v in inv["verify"]:
+            lines.append(f"- `{v}`")
+    lines.extend(["", f"_Source of truth: `{inv['file']}`_"])
+    return "\n".join(lines) + "\n"
+
+
+def _render_rule_file(target: str, inv: dict[str, Any]) -> str:
+    globs = list(inv.get("applies_to", []))
+    desc = f"Batten invariant {inv['id']}: {inv.get('summary') or inv['file']}"
+    body = _render_rule_body(inv)
+
+    if target == "cursor":
+        fm = [
+            "---",
+            f"description: {json.dumps(desc)}",
+            "globs:",
+            *[f"  - {json.dumps(g)}" for g in globs],
+            "alwaysApply: false",
+            "---",
+            "",
+        ]
+        return "\n".join(fm) + body
+
+    if target == "claude":
+        fm = [
+            "---",
+            "paths:",
+            *[f"  - {json.dumps(g)}" for g in globs],
+            "---",
+            "",
+        ]
+        return "\n".join(fm) + body
+
+    if target == "copilot":
+        apply_to = ",".join(globs)
+        fm = [
+            "---",
+            f"applyTo: {json.dumps(apply_to)}",
+            "---",
+            "",
+        ]
+        return "\n".join(fm) + body
+
+    if target == "kiro":
+        match_pattern = ",".join(globs)
+        fm = [
+            "---",
+            "inclusion: fileMatch",
+            f"fileMatchPattern: {json.dumps(match_pattern)}",
+            "---",
+            "",
+        ]
+        return "\n".join(fm) + body
+
+    raise ValueError(f"Unsupported scoped rule target: '{target}'")
+
+
+def _is_batten_owned_rule(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return GENERATED_RULE_MARKER in text
+
+
+def _expected_rule_files(root: Path, targets: list[str], invariants: dict[str, dict[str, Any]]) -> dict[Path, str]:
+    active = [inv for inv in invariants.values() if inv.get("status") == "active"]
+    active.sort(key=lambda x: x["id"])
+    expected: dict[Path, str] = {}
+    for target in targets:
+        if target not in _RULE_TARGET_DIRS:
+            raise ValueError(f"Unknown rule target '{target}' (allowed: {list(SUPPORTED_RULE_TARGETS)})")
+        rel_dir, ext = _RULE_TARGET_DIRS[target]
+        base_dir = root / rel_dir
+        for inv in active:
+            filename = f"{_invariant_rule_slug(inv['id'])}{ext}"
+            expected[base_dir / filename] = _render_rule_file(target, inv)
+    return expected
+
+
+def compile_invariant_rules(
+    root: Path,
+    targets: list[str] | None = None,
+    preloaded_invariants: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
+    """Compile active batten/invariants/*.md into native path-scoped rules, pruning stale Batten-owned files."""
+    if targets is None:
+        cfg, cfg_errs = load_batten_config(root)
+        if cfg_errs:
+            raise ValueError("; ".join(cfg_errs))
+        effective_targets = list(cfg.get("rule_targets", []))
+    else:
+        effective_targets = list(dict.fromkeys(targets))
+
+    if not effective_targets:
+        return []
+
+    invariants = preloaded_invariants if preloaded_invariants is not None else load_invariants(root)[0]
+    expected = _expected_rule_files(root, effective_targets, invariants)
+
+    # Validate ownership before writing any file so hand-authored rules are never clobbered
+    for path in expected:
+        if (path.exists() or path.is_symlink()) and not _is_batten_owned_rule(path):
+            raise ValueError(
+                f"Refusing to overwrite hand-authored scoped rule '{path.relative_to(root).as_posix()}' "
+                f"(missing '{GENERATED_RULE_MARKER}')."
+            )
+
+    written: list[str] = []
+    for path, content in expected.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8", newline="\n")
+        written.append(path.relative_to(root).as_posix())
+
+    # Prune stale Batten-owned rule files for removed/deprecated/superseded invariants
+    expected_set = set(expected.keys())
+    for target in effective_targets:
+        rel_dir, ext = _RULE_TARGET_DIRS[target]
+        base_dir = root / rel_dir
+        if not base_dir.is_dir():
+            continue
+        for existing in sorted(base_dir.iterdir()):
+            if existing in expected_set:
+                continue
+            if existing.name.startswith("batten-") and existing.name.endswith(ext) and _is_batten_owned_rule(existing):
+                existing.unlink()
+
+    return written
+
+
+def check_invariant_rules_drift(
+    root: Path,
+    targets: list[str] | None = None,
+    preloaded_invariants: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
+    """Verify compiled scoped rules match active invariants with zero drift and no stale Batten-owned files."""
+    if targets is None:
+        cfg, cfg_errs = load_batten_config(root)
+        if cfg_errs:
+            return []
+        effective_targets = list(cfg.get("rule_targets", []))
+    else:
+        effective_targets = list(dict.fromkeys(targets))
+
+    if not effective_targets:
+        return []
+
+    invariants = preloaded_invariants if preloaded_invariants is not None else load_invariants(root)[0]
+    expected = _expected_rule_files(root, effective_targets, invariants)
+    errors: list[str] = []
+
+    for path, expected_content in expected.items():
+        rel = path.relative_to(root).as_posix()
+        if not path.exists():
+            errors.append(f"{rel}: missing compiled scoped rule (run `batten compile`)")
+            continue
+        if path.is_symlink() or not path.is_file():
+            errors.append(f"{rel}: compiled scoped rule must be a regular non-symlink file")
+            continue
+        try:
+            actual = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"{rel}: unreadable compiled scoped rule ({exc})")
+            continue
+        if actual != expected_content:
+            errors.append(f"{rel}: compiled scoped rule drifted from source invariant (run `batten compile`)")
+
+    expected_set = set(expected.keys())
+    for target in effective_targets:
+        rel_dir, ext = _RULE_TARGET_DIRS[target]
+        base_dir = root / rel_dir
+        if not base_dir.is_dir():
+            continue
+        for existing in sorted(base_dir.iterdir()):
+            if existing in expected_set:
+                continue
+            if existing.name.startswith("batten-") and existing.name.endswith(ext) and _is_batten_owned_rule(existing):
+                rel = existing.relative_to(root).as_posix()
+                errors.append(f"{rel}: stale compiled scoped rule for inactive/removed invariant (run `batten compile`)")
+
+    return errors
 
 # === module: skills.py ===
 """Part 4: Strict 6-key SKILL.md validator, deterministic SHA-256, and closed-inventory skill policy."""
@@ -2484,19 +3003,18 @@ VALID_PHASES = {"pre_shell", "pre_write", "post_edit", "pre_stop", "git_pre_comm
 VALID_TARGETS = {"claude", "codex", "gemini", "cursor", "copilot", "windsurf", "kiro", "git"}
 
 DANGEROUS_SHELL_RE = re.compile(
-    r"(\b(?:curl|wget)\s+[^|]+\|\s*(?:sudo\s+)?(?:ba)?sh\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|\n]*--force-reset)\b)",
+    r"(\b(?:curl|wget)\s+[^|]+\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|\b(?:ba|z|da|k)?sh\s+<\(\s*(?:curl|wget)\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|\n]*--force-reset)\b)",
     re.IGNORECASE,
 )
-_BACKSTOP_RM_RE = re.compile(
-    r"\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*[rR][a-zA-Z]*)\s+(?:--\s+)?([^\s;&|`'\"()]+|\"[^\"]+\"|'[^']+')",
-    re.IGNORECASE,
-)
-_BACKSTOP_GIT_RE = re.compile(
-    r"(\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*(?:(?<!\S)--force(?![-\w])|(?<!\S)-f(?!\S))|\bgit\b[^;&|\n]*\breset\s+--hard\b)",
-    re.IGNORECASE,
-)
-_CMD_SPLIT_RE = re.compile(r"(?:\|\||&&|[;|&`\n])")
 _RM_EXACT_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "~/*", ".", "./", "./*", ".*", "*", "*/", "..", ".git", "./.git"}
+_SAFE_TEMP_PREFIXES = (
+    "/tmp/",
+    "/private/tmp/",
+    "/var/folders/",
+    "/private/var/folders/",
+    "$TMPDIR/",
+    "${TMPDIR}/",
+)
 _GIT_GLOBAL_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
 _WRAPPER_VALUE_OPTS: dict[str, set[str]] = {
     "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U"},
@@ -2504,6 +3022,8 @@ _WRAPPER_VALUE_OPTS: dict[str, set[str]] = {
     "nice": {"-n"},
 }
 _WRAPPER_CMDS = {"sudo", "doas", "command", "env", "nohup", "time", "nice", "exec", "xargs"}
+_SHELL_INTERPRETERS = {"sh", "bash", "zsh", "dash", "ksh"}
+_MAX_SHELL_PARSE_DEPTH = 4
 
 
 def _is_dangerous_rm_target(raw_target: str) -> bool:
@@ -2512,6 +3032,8 @@ def _is_dangerous_rm_target(raw_target: str) -> bool:
         return False
     if t in _RM_EXACT_DANGEROUS_TARGETS:
         return True
+    if t.rstrip("/") in ("$TMPDIR", "${TMPDIR}"):
+        return True
     if t.startswith("~") or t.startswith("$HOME") or t.startswith("${HOME"):
         return True
     parts = [p for p in t.split("/") if p]
@@ -2519,11 +3041,13 @@ def _is_dangerous_rm_target(raw_target: str) -> bool:
         return True
     if t == ".git" or t.startswith(".git/") or t.endswith("/.git"):
         return True
-    if t.startswith("/"):
-        # Allow only subpaths strictly inside /tmp/ or /private/tmp/
-        for safe_prefix in ("/tmp/", "/private/tmp/"):
-            if t.startswith(safe_prefix) and len(t) > len(safe_prefix):
+    for safe_prefix in _SAFE_TEMP_PREFIXES:
+        if t.startswith(safe_prefix):
+            rest = t[len(safe_prefix):].strip("/")
+            if rest and rest not in ("*", ".", ".."):
                 return False
+            return True
+    if t.startswith("/"):
         return True
     return False
 
@@ -2555,29 +3079,208 @@ def _unwrap_cmd_prefix(tokens: list[str]) -> list[str]:
     return tokens[i:]
 
 
-def _is_dangerous_shell_command(cmd: str) -> bool:
-    """Detect destructive shell commands using whole-string backstops plus token-aware parsing."""
+def _split_shell_commands(cmd: str) -> list[str]:
+    """Split a shell command string on top-level operators (||, &&, ;, |, &, newline) respecting quotes and grouping."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    paren_depth = 0
+    i = 0
+    n = len(cmd)
+
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if ch == "(":
+                paren_depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if paren_depth == 0:
+                # Preserve fd redirections like 2>&1 or >&2
+                if ch == "&" and i > 0 and cmd[i - 1] in (">", "<"):
+                    buf.append(ch)
+                    i += 1
+                    continue
+                if ch in (";", "\n"):
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append(seg)
+                    buf = []
+                    i += 1
+                    continue
+                if ch in ("|", "&"):
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append(seg)
+                    buf = []
+                    if i + 1 < n and cmd[i + 1] == ch:
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+        buf.append(ch)
+        i += 1
+
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _extract_shell_substitutions(cmd: str) -> list[str]:
+    """Extract inner commands from $(...), <(...), and `...` outside single quotes."""
+    subs: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(cmd)
+
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single:
+            if ch == "`":
+                j = i + 1
+                esc_bt = False
+                while j < n:
+                    if esc_bt:
+                        esc_bt = False
+                    elif cmd[j] == "\\":
+                        esc_bt = True
+                    elif cmd[j] == "`":
+                        break
+                    j += 1
+                inner = cmd[i + 1 : j].strip()
+                if inner:
+                    subs.append(inner)
+                i = j + 1
+                continue
+            if (ch == "$" or (ch in ("<", ">") and not in_double)) and i + 1 < n and cmd[i + 1] == "(":
+                depth = 1
+                j = i + 2
+                s_q = False
+                d_q = False
+                esc_p = False
+                while j < n and depth > 0:
+                    c2 = cmd[j]
+                    if esc_p:
+                        esc_p = False
+                    elif c2 == "\\" and not s_q:
+                        esc_p = True
+                    elif c2 == "'" and not d_q:
+                        s_q = not s_q
+                    elif c2 == '"' and not s_q:
+                        d_q = not d_q
+                    elif not s_q and not d_q:
+                        if c2 == "(":
+                            depth += 1
+                        elif c2 == ")":
+                            depth -= 1
+                    j += 1
+                inner = cmd[i + 2 : j - 1 if depth == 0 else j].strip()
+                if inner:
+                    subs.append(inner)
+                i = j
+                continue
+        i += 1
+    return subs
+
+
+def _check_shell_ast(cmd: str, depth: int = 0) -> bool:
+    """Recursively detect destructive shell commands across subshells, substitutions, bash -c, and eval."""
+    if depth > _MAX_SHELL_PARSE_DEPTH or not cmd.strip():
+        return False
     if DANGEROUS_SHELL_RE.search(cmd):
         return True
-    if _BACKSTOP_GIT_RE.search(cmd):
-        return True
-    for rm_m in _BACKSTOP_RM_RE.finditer(cmd):
-        t_backstop = rm_m.group(1).strip("\"'")
-        # Only trigger whole-string rm backstop on root/home/parent/.git targets so `echo rm -rf .` stays allowed
-        if t_backstop != "." and t_backstop != "./" and _is_dangerous_rm_target(t_backstop):
+    for sub in _extract_shell_substitutions(cmd):
+        if _check_shell_ast(sub, depth + 1):
             return True
-    for raw_seg in _CMD_SPLIT_RE.split(cmd):
+
+    for raw_seg in _split_shell_commands(cmd):
         seg = raw_seg.strip()
-        while seg.startswith(("$(", "(", "{")):
-            seg = seg[2:].lstrip() if seg.startswith("$(") else seg[1:].lstrip()
-        seg = seg.rstrip(")}").strip()
         if not seg:
             continue
+        # Unwrap subshell `( ... )` or brace group `{ ...; }` recursively
+        if (seg.startswith("(") and seg.endswith(")")) or (seg.startswith("{") and seg.endswith("}")):
+            inner = seg[1:-1].strip().rstrip(";").strip()
+            if inner and _check_shell_ast(inner, depth + 1):
+                return True
+            continue
+        if seg.startswith(("{", "(")):
+            seg = seg[1:].lstrip()
+        if seg.endswith(("}", ")")):
+            seg = seg[:-1].rstrip()
+        if not seg:
+            continue
+
         tokens = _unwrap_cmd_prefix(_tokenize_segment(seg))
         if not tokens:
             continue
         head = os.path.basename(tokens[0]).lower()
         args = tokens[1:]
+
+        if head in _SHELL_INTERPRETERS:
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a == "--":
+                    break
+                if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
+                    if i + 1 < len(args) and _check_shell_ast(args[i + 1], depth + 1):
+                        return True
+                    break
+                i += 1
+            continue
+
+        if head == "eval":
+            eval_str = " ".join(args).strip()
+            if eval_str and _check_shell_ast(eval_str, depth + 1):
+                return True
+            continue
 
         if head == "git":
             idx = 0
@@ -2595,7 +3298,7 @@ def _is_dangerous_shell_command(cmd: str) -> bool:
                     return True
             elif subcmd == "push":
                 for a in subargs:
-                    if a == "--force" or a == "--delete":
+                    if a in ("--force", "--delete", "--mirror"):
                         return True
                     if a.startswith("-") and not a.startswith("--") and ("f" in a[1:] or "d" in a[1:]):
                         return True
@@ -2622,6 +3325,34 @@ def _is_dangerous_shell_command(cmd: str) -> bool:
                             has_x = True
                 if has_f and has_d and has_x:
                     return True
+            elif subcmd == "branch":
+                has_d = False
+                has_f = False
+                for a in subargs:
+                    if a == "--":
+                        break
+                    if a == "--delete":
+                        has_d = True
+                    elif a == "--force":
+                        has_f = True
+                    elif a.startswith("-") and not a.startswith("--"):
+                        flags = a[1:]
+                        if "D" in flags:
+                            return True
+                        if "d" in flags:
+                            has_d = True
+                        if "f" in flags:
+                            has_f = True
+                if has_d and has_f:
+                    return True
+            elif subcmd == "checkout":
+                positional = [a for a in subargs if a != "--" and not a.startswith("-")]
+                if any(p in (".", "./") for p in positional):
+                    return True
+            elif subcmd == "restore":
+                positional = [a for a in subargs if a != "--" and not a.startswith("-")]
+                if any(p in (".", "./") for p in positional):
+                    return True
 
         elif head == "rm":
             has_r = False
@@ -2647,7 +3378,22 @@ def _is_dangerous_shell_command(cmd: str) -> bool:
                     targets.append(tok)
             if has_r and has_f and any(_is_dangerous_rm_target(t) for t in targets):
                 return True
+
+        elif head == "find":
+            if "-delete" in args:
+                roots: list[str] = []
+                for tok in args:
+                    if tok.startswith("-") or tok in ("(", ")", "!", ","):
+                        break
+                    roots.append(tok)
+                if not roots or any(_is_dangerous_rm_target(r) for r in roots):
+                    return True
     return False
+
+
+def _is_dangerous_shell_command(cmd: str) -> bool:
+    """Detect destructive shell commands using quote-aware, recursive shell parsing."""
+    return _check_shell_ast(cmd, depth=0)
 SENSITIVE_FILE_BASENAMES = {
     ".env",
     "id_rsa",
@@ -3417,7 +4163,10 @@ def run_check_suite(
 ) -> dict[str, Any]:
     """Unified deterministic check suite shared by CLI (`batten check`) and MCP (`batten_check`)."""
     errors: list[str] = []
+    warnings: list[str] = []
     notes: list[str] = []
+
+    cfg, _ = load_batten_config(root)
 
     ctx_errs, ctx_notes = check_context(root)
     errors.extend(ctx_errs)
@@ -3431,6 +4180,7 @@ def run_check_suite(
 
     invariants, inv_load_errs = load_invariants(root)
     errors.extend(check_invariants(root, preloaded=(invariants, inv_load_errs)))
+    errors.extend(check_invariant_rules_drift(root, preloaded_invariants=invariants))
     errors.extend(check_llp_v2(root))
     errors.extend(check_design_md(root))
 
@@ -3447,10 +4197,18 @@ def run_check_suite(
             errors.append(diff_err)
         else:
             preloaded_changeset = changeset
-            errors.extend(check_tests_not_weakened(root, changeset["merge_base_sha"], changeset["head_sha"]))
+            errors.extend(
+                check_tests_not_weakened(
+                    root,
+                    changeset["merge_base_sha"],
+                    changeset["head_sha"],
+                    ignore_globs=cfg.get("tests_not_weakened_ignore", []),
+                )
+            )
 
     verifiers_run = 0
     verifiers_skipped_reason: str | None = None
+    verifier_results: list[dict[str, Any]] = []
     if verify_invariants:
         if diff_gate_err:
             verifiers_skipped_reason = diff_gate_err
@@ -3463,7 +4221,7 @@ def run_check_suite(
                 else:
                     preloaded_changeset = wt_changeset
             if verifiers_skipped_reason is None:
-                v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
+                v_errs, verifiers_run, verifier_results = run_bound_invariant_verifiers_report(
                     root,
                     diff_ref=norm_diff,
                     preloaded_invariants=invariants,
@@ -3471,12 +4229,31 @@ def run_check_suite(
                 )
                 errors.extend(v_errs)
 
+    verifier_modifications = detect_verifier_modifications(invariants, preloaded_changeset)
+    for mod in verifier_modifications:
+        inv_part = f" for invariant '{mod['invariant_id']}'" if mod["invariant_id"] else ""
+        msg = f"{mod['path']}: verifier-modified ({mod['kind']}){inv_part} — requires independent review"
+        if cfg.get("fail_on_verifier_modified"):
+            errors.append(msg)
+        else:
+            warnings.append(msg)
+
+    findings = [
+        *[classify_message_finding(e, severity="error", default_code="check.error") for e in errors],
+        *[classify_message_finding(w, severity="warning", default_code="check.warning") for w in warnings],
+        *[classify_message_finding(n, severity="note", default_code="check.note") for n in notes],
+    ]
+
     return {
         "ok": not errors,
         "errors": errors,
+        "warnings": warnings,
         "notes": notes,
+        "findings": findings,
         "invariants_checked": len(invariants),
         "verifiers_run": verifiers_run,
+        "verifier_results": verifier_results,
+        "verifier_modifications": verifier_modifications,
         "verifiers_skipped_reason": verifiers_skipped_reason,
     }
 
@@ -3504,7 +4281,20 @@ def _is_test_file(rel_path: str) -> bool:
     return bool(_TEST_FILENAME_RE.search(p.name))
 
 
-def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = None) -> list[str]:
+_DEFAULT_TESTS_NOT_WEAKENED_IGNORE = (
+    "bin/batten",
+    "dist/batten",
+    "**/bin/batten",
+    "**/dist/batten",
+)
+
+
+def check_tests_not_weakened(
+    root: Path,
+    base_ref: str,
+    head_ref: str | None = None,
+    ignore_globs: list[str] | None = None,
+) -> list[str]:
     """Scan git diff against base_ref (or base_ref..head_ref) for test-weakening anti-patterns (JS/TS/Python)."""
     diff_cmd = (
         ["git", "diff", "--relative", "--unified=0", base_ref, head_ref]
@@ -3520,6 +4310,7 @@ def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = N
     if proc.returncode != 0:
         return [f"git diff {base_ref} failed: {proc.stderr.strip()}"]
 
+    all_ignore = list(_DEFAULT_TESTS_NOT_WEAKENED_IGNORE) + list(ignore_globs or [])
     errors: list[str] = []
     current_file = ""
     added_asserts = 0
@@ -3542,6 +4333,8 @@ def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = N
             current_file = line[6:]
             continue
         if line.startswith("+++ /dev/null") or line.startswith("--- /dev/null"):
+            continue
+        if current_file and any(_glob_matches(current_file, pat) for pat in all_ignore):
             continue
         is_test_file = _is_test_file(current_file)
         if line.startswith("+") and not line.startswith("+++"):
@@ -4615,6 +5408,7 @@ def format_status_terminal(status: dict[str, Any]) -> str:
 
 import hmac
 
+
 HIGH_RISK_PATTERNS = (
     "auth",
     "security",
@@ -4636,6 +5430,8 @@ HIGH_RISK_PATTERNS = (
     ".pre-commit-hooks.yaml",
     "skills-lock.json",
     ".batten/skill-policy.json",
+    ".batten/config.json",
+    "batten/invariants/",
 )
 
 CRITICAL_RISK_PATTERNS = (
@@ -4764,27 +5560,40 @@ def _path_matches_risk_pattern(rel_path: str, pat: str) -> bool:
     if pat_low.endswith("s") and len(pat_low) > 2:
         accepted.add(pat_low[:-1])
     for part in norm.split("/"):
-        camel_split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", part)
-        camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", camel_split)
-        camel_split = re.sub(r"([A-Za-z])([0-9])", r"\1_\2", camel_split)
-        camel_split = re.sub(r"([0-9])([A-Za-z])", r"\1_\2", camel_split)
-        tokens = [t for t in re.split(r"[^a-z0-9]+", camel_split.lower()) if t]
-        if any(t in accepted for t in tokens):
-            return True
-        if any((tokens[i] + tokens[i + 1]) in accepted for i in range(len(tokens) - 1)):
-            return True
+        for word in (w for w in re.split(r"[^A-Za-z0-9]+", part) if w):
+            if word.lower() in accepted:
+                return True
+            camel_split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", word)
+            camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", camel_split)
+            camel_split = re.sub(r"([A-Za-z])([0-9])", r"\1_\2", camel_split)
+            camel_split = re.sub(r"([0-9])([A-Za-z])", r"\1_\2", camel_split)
+            subtokens = [t for t in camel_split.lower().split("_") if t]
+            if any(t in accepted for t in subtokens):
+                return True
+            if any((subtokens[i] + subtokens[i + 1]) in accepted for i in range(len(subtokens) - 1)):
+                return True
     return False
 
 
-def classify_risk_tier(changed_files: list[str]) -> str:
-    """Linear-style risk-tiered review classification over ALL changed files."""
+def classify_risk_tier(changed_files: list[str], root: Path | None = None) -> str:
+    """Linear-style risk-tiered review classification over ALL changed files (with optional .batten/config.json overrides)."""
     if not changed_files:
         return "low"
+    extra_critical: list[str] = []
+    extra_high: list[str] = []
+    if root is not None:
+        cfg, _ = load_batten_config(root)
+        overrides = cfg.get("risk_tier_overrides", {})
+        if isinstance(overrides, dict):
+            extra_critical = list(overrides.get("critical", []))
+            extra_high = list(overrides.get("high", []))
+    critical_pats = tuple(CRITICAL_RISK_PATTERNS) + tuple(extra_critical)
+    high_pats = tuple(HIGH_RISK_PATTERNS) + tuple(extra_high)
     for f in changed_files:
-        if any(_path_matches_risk_pattern(f, pat) for pat in CRITICAL_RISK_PATTERNS):
+        if any(_path_matches_risk_pattern(f, pat) for pat in critical_pats):
             return "critical"
     for f in changed_files:
-        if any(_path_matches_risk_pattern(f, pat) for pat in HIGH_RISK_PATTERNS):
+        if any(_path_matches_risk_pattern(f, pat) for pat in high_pats):
             return "high"
     lower_files = [f.replace("\\", "/").lower() for f in changed_files]
     if all(f.endswith((".md", ".txt", ".json")) or "/tests/" in f or f.startswith("tests/") for f in lower_files):
@@ -4896,7 +5705,7 @@ def collect_evidence(
     if mutated_during_run:
         gaps.append("Repository or working-tree state mutated during verification commands; re-run checks on a clean snapshot.")
 
-    risk_tier = classify_risk_tier(changed_files)
+    risk_tier = classify_risk_tier(changed_files, root=root)
 
     if not checks:
         gaps.append("No automated verifier commands were executed during collection.")
@@ -4994,7 +5803,7 @@ def verify_evidence(
             errors.append(
                 f"diff_sha256 mismatch: bundle={data['diff_sha256'][:12]} != current={current_digest[:12]} (code changed after verification)."
             )
-        live_risk_tier = classify_risk_tier(live_changed)
+        live_risk_tier = classify_risk_tier(live_changed, root=root)
         if data["risk_tier"] != live_risk_tier:
             errors.append(
                 f"risk_tier mismatch: bundle claimed '{data['risk_tier']}', live diff classifies as '{live_risk_tier}'."
@@ -5266,7 +6075,7 @@ def run_doctor(root: Path) -> dict[str, Any]:
     else:
         add("hooks", "warn", "hooks.yaml not present (optional; add for cross-harness safety hooks)")
 
-    # 4. Invariants & Skill Policy
+    # 4. Invariants, Compiled Scoped Rules & Skill Policy
     inv_errs = check_invariants(root)
     if inv_errs:
         add("invariants", "error", "; ".join(inv_errs))
@@ -5274,6 +6083,15 @@ def run_doctor(root: Path) -> dict[str, Any]:
         inv_dir = root / "batten" / "invariants"
         count = len(list(inv_dir.rglob("*.md"))) if inv_dir.is_dir() else 0
         add("invariants", "ok", f"{count} invariant contract(s) valid")
+
+    cfg, _ = load_batten_config(root)
+    rule_targets = cfg.get("rule_targets", [])
+    if rule_targets:
+        rule_errs = check_invariant_rules_drift(root)
+        if rule_errs:
+            add("scoped_rules", "error", "; ".join(rule_errs))
+        else:
+            add("scoped_rules", "ok", f"compiled scoped rules in sync ({', '.join(rule_targets)})")
 
     skill_errs, skill_warns = check_skills(root)
     lock_errs = check_skills_lock(root)
@@ -5586,9 +6404,11 @@ def serve_mcp_stdio(root: Path, stdin: TextIO | None = None, stdout: TextIO | No
 
 MODULE_ORDER = [
     "config.py",
+    "findings.py",
     "context.py",
     "llp_design.py",
     "intent.py",
+    "rules.py",
     "skills.py",
     "pack.py",
     "hooks.py",
@@ -5885,6 +6705,15 @@ def cmd_compile(args: argparse.Namespace) -> int:
     try:
         for w in compile_hooks(root, out_dir):
             print(f"✓ compiled hooks.yaml -> {w}")
+        raw_rules = getattr(args, "rules", None)
+        rule_targets: list[str] | None = None
+        if raw_rules is not None:
+            if raw_rules == "all":
+                rule_targets = list(SUPPORTED_RULE_TARGETS)
+            else:
+                rule_targets = [t.strip() for t in raw_rules.split(",") if t.strip()]
+        for rw in compile_invariant_rules(root, targets=rule_targets):
+            print(f"✓ compiled scoped rule -> {rw}")
     except ValueError as exc:
         print(f"✗ {exc}", file=sys.stderr)
         return 1
@@ -6010,31 +6839,49 @@ def cmd_check(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     result = run_check_suite(root, diff_ref=args.diff, verify_invariants=args.verify_invariants)
     errors: list[str] = result["errors"]
+    warnings: list[str] = result.get("warnings", [])
     notes: list[str] = result["notes"]
+    findings: list[dict[str, object]] = result.get("findings", [])
 
     if as_json:
         payload = {
             "ok": len(errors) == 0,
             "error_count": len(errors),
+            "warning_count": len(warnings),
             "note_count": len(notes),
             "errors": errors,
+            "warnings": warnings,
             "notes": notes,
+            "findings": findings,
             "invariants_checked": result.get("invariants_checked", 0),
             "verifiers_run": result.get("verifiers_run", 0),
+            "verifier_results": result.get("verifier_results", []),
+            "verifier_modifications": result.get("verifier_modifications", []),
             "verifiers_skipped_reason": result.get("verifiers_skipped_reason"),
         }
         print(json.dumps(payload, indent=2))
         return 1 if errors else 0
 
     if out_fmt == "github":
-        for n in notes:
-            print(f"::warning::{_escape_github_data(n)}")
-        for e in errors:
-            print(f"::error::{_escape_github_data(e)}")
+        for f in findings:
+            sev = str(f.get("severity", "error"))
+            gh_level = "error" if sev == "error" else "warning"
+            fpath = str(f.get("path", ""))
+            fline = f.get("line")
+            props: list[str] = []
+            if fpath:
+                props.append(f"file={_escape_github_property(fpath)}")
+            if isinstance(fline, int) and fline > 0:
+                props.append(f"line={fline}")
+            prop_str = (" " + ",".join(props)) if props else ""
+            msg = _escape_github_data(str(f.get("message", "")))
+            print(f"::{gh_level}{prop_str}::{msg}")
         return 1 if errors else 0
 
     for n in notes:
         print(f"ℹ {n}")
+    for w in warnings:
+        print(f"⚠ {w}", file=sys.stderr)
     if errors:
         for e in errors:
             print(f"✗ {e}", file=sys.stderr)
@@ -6337,8 +7184,9 @@ def main() -> int:
     p_init.add_argument("--all-harnesses", action="store_true", help="Scaffold pointers for Claude, Gemini, GitHub Copilot, and JetBrains Junie")
     p_init.set_defaults(func=cmd_init)
 
-    p_comp = sub.add_parser("compile", help="Compile AGENTS.src.md and hooks.yaml (Claude, Codex, Gemini, Cursor, Copilot, Windsurf, Kiro, Lefthook)")
+    p_comp = sub.add_parser("compile", help="Compile AGENTS.src.md, hooks.yaml, and native path-scoped invariant rules")
     p_comp.add_argument("--hooks-out", default=None)
+    p_comp.add_argument("--rules", nargs="?", const="all", default=None, help="Compile invariants into scoped rules (all or comma-separated: cursor,claude,copilot,kiro)")
     p_comp.set_defaults(func=cmd_compile)
 
     p_hk = sub.add_parser("hook", help="Fail-closed stdlib Python hook dispatcher (no Bash/jq required)")

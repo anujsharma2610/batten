@@ -9,16 +9,21 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .config import load_batten_config
 from .context import check_context
+from .findings import classify_message_finding
 from .intent import (
+    _glob_matches,
     check_invariants,
+    detect_verifier_modifications,
     load_invariants,
     normalize_diff_ref,
     resolve_git_changeset,
-    run_bound_invariant_verifiers_detailed,
+    run_bound_invariant_verifiers_report,
     validate_diff_ref,
 )
 from .llp_design import check_design_md, check_llp_v2
+from .rules import check_invariant_rules_drift
 from .skills import check_skills, check_skills_lock
 
 MAX_SILENT_TAIL_CHARS = 4_000
@@ -33,7 +38,10 @@ def run_check_suite(
 ) -> dict[str, Any]:
     """Unified deterministic check suite shared by CLI (`batten check`) and MCP (`batten_check`)."""
     errors: list[str] = []
+    warnings: list[str] = []
     notes: list[str] = []
+
+    cfg, _ = load_batten_config(root)
 
     ctx_errs, ctx_notes = check_context(root)
     errors.extend(ctx_errs)
@@ -47,6 +55,7 @@ def run_check_suite(
 
     invariants, inv_load_errs = load_invariants(root)
     errors.extend(check_invariants(root, preloaded=(invariants, inv_load_errs)))
+    errors.extend(check_invariant_rules_drift(root, preloaded_invariants=invariants))
     errors.extend(check_llp_v2(root))
     errors.extend(check_design_md(root))
 
@@ -63,10 +72,18 @@ def run_check_suite(
             errors.append(diff_err)
         else:
             preloaded_changeset = changeset
-            errors.extend(check_tests_not_weakened(root, changeset["merge_base_sha"], changeset["head_sha"]))
+            errors.extend(
+                check_tests_not_weakened(
+                    root,
+                    changeset["merge_base_sha"],
+                    changeset["head_sha"],
+                    ignore_globs=cfg.get("tests_not_weakened_ignore", []),
+                )
+            )
 
     verifiers_run = 0
     verifiers_skipped_reason: str | None = None
+    verifier_results: list[dict[str, Any]] = []
     if verify_invariants:
         if diff_gate_err:
             verifiers_skipped_reason = diff_gate_err
@@ -79,7 +96,7 @@ def run_check_suite(
                 else:
                     preloaded_changeset = wt_changeset
             if verifiers_skipped_reason is None:
-                v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
+                v_errs, verifiers_run, verifier_results = run_bound_invariant_verifiers_report(
                     root,
                     diff_ref=norm_diff,
                     preloaded_invariants=invariants,
@@ -87,12 +104,31 @@ def run_check_suite(
                 )
                 errors.extend(v_errs)
 
+    verifier_modifications = detect_verifier_modifications(invariants, preloaded_changeset)
+    for mod in verifier_modifications:
+        inv_part = f" for invariant '{mod['invariant_id']}'" if mod["invariant_id"] else ""
+        msg = f"{mod['path']}: verifier-modified ({mod['kind']}){inv_part} — requires independent review"
+        if cfg.get("fail_on_verifier_modified"):
+            errors.append(msg)
+        else:
+            warnings.append(msg)
+
+    findings = [
+        *[classify_message_finding(e, severity="error", default_code="check.error") for e in errors],
+        *[classify_message_finding(w, severity="warning", default_code="check.warning") for w in warnings],
+        *[classify_message_finding(n, severity="note", default_code="check.note") for n in notes],
+    ]
+
     return {
         "ok": not errors,
         "errors": errors,
+        "warnings": warnings,
         "notes": notes,
+        "findings": findings,
         "invariants_checked": len(invariants),
         "verifiers_run": verifiers_run,
+        "verifier_results": verifier_results,
+        "verifier_modifications": verifier_modifications,
         "verifiers_skipped_reason": verifiers_skipped_reason,
     }
 
@@ -120,7 +156,20 @@ def _is_test_file(rel_path: str) -> bool:
     return bool(_TEST_FILENAME_RE.search(p.name))
 
 
-def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = None) -> list[str]:
+_DEFAULT_TESTS_NOT_WEAKENED_IGNORE = (
+    "bin/batten",
+    "dist/batten",
+    "**/bin/batten",
+    "**/dist/batten",
+)
+
+
+def check_tests_not_weakened(
+    root: Path,
+    base_ref: str,
+    head_ref: str | None = None,
+    ignore_globs: list[str] | None = None,
+) -> list[str]:
     """Scan git diff against base_ref (or base_ref..head_ref) for test-weakening anti-patterns (JS/TS/Python)."""
     diff_cmd = (
         ["git", "diff", "--relative", "--unified=0", base_ref, head_ref]
@@ -136,6 +185,7 @@ def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = N
     if proc.returncode != 0:
         return [f"git diff {base_ref} failed: {proc.stderr.strip()}"]
 
+    all_ignore = list(_DEFAULT_TESTS_NOT_WEAKENED_IGNORE) + list(ignore_globs or [])
     errors: list[str] = []
     current_file = ""
     added_asserts = 0
@@ -158,6 +208,8 @@ def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = N
             current_file = line[6:]
             continue
         if line.startswith("+++ /dev/null") or line.startswith("--- /dev/null"):
+            continue
+        if current_file and any(_glob_matches(current_file, pat) for pat in all_ignore):
             continue
         is_test_file = _is_test_file(current_file)
         if line.startswith("+") and not line.startswith("+++"):

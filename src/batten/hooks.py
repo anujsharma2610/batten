@@ -16,19 +16,18 @@ VALID_PHASES = {"pre_shell", "pre_write", "post_edit", "pre_stop", "git_pre_comm
 VALID_TARGETS = {"claude", "codex", "gemini", "cursor", "copilot", "windsurf", "kiro", "git"}
 
 DANGEROUS_SHELL_RE = re.compile(
-    r"(\b(?:curl|wget)\s+[^|]+\|\s*(?:sudo\s+)?(?:ba)?sh\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|\n]*--force-reset)\b)",
+    r"(\b(?:curl|wget)\s+[^|]+\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|\b(?:ba|z|da|k)?sh\s+<\(\s*(?:curl|wget)\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|\n]*--force-reset)\b)",
     re.IGNORECASE,
 )
-_BACKSTOP_RM_RE = re.compile(
-    r"\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*[rR][a-zA-Z]*)\s+(?:--\s+)?([^\s;&|`'\"()]+|\"[^\"]+\"|'[^']+')",
-    re.IGNORECASE,
-)
-_BACKSTOP_GIT_RE = re.compile(
-    r"(\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*(?:(?<!\S)--force(?![-\w])|(?<!\S)-f(?!\S))|\bgit\b[^;&|\n]*\breset\s+--hard\b)",
-    re.IGNORECASE,
-)
-_CMD_SPLIT_RE = re.compile(r"(?:\|\||&&|[;|&`\n])")
 _RM_EXACT_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "~/*", ".", "./", "./*", ".*", "*", "*/", "..", ".git", "./.git"}
+_SAFE_TEMP_PREFIXES = (
+    "/tmp/",
+    "/private/tmp/",
+    "/var/folders/",
+    "/private/var/folders/",
+    "$TMPDIR/",
+    "${TMPDIR}/",
+)
 _GIT_GLOBAL_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
 _WRAPPER_VALUE_OPTS: dict[str, set[str]] = {
     "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U"},
@@ -36,6 +35,8 @@ _WRAPPER_VALUE_OPTS: dict[str, set[str]] = {
     "nice": {"-n"},
 }
 _WRAPPER_CMDS = {"sudo", "doas", "command", "env", "nohup", "time", "nice", "exec", "xargs"}
+_SHELL_INTERPRETERS = {"sh", "bash", "zsh", "dash", "ksh"}
+_MAX_SHELL_PARSE_DEPTH = 4
 
 
 def _is_dangerous_rm_target(raw_target: str) -> bool:
@@ -44,6 +45,8 @@ def _is_dangerous_rm_target(raw_target: str) -> bool:
         return False
     if t in _RM_EXACT_DANGEROUS_TARGETS:
         return True
+    if t.rstrip("/") in ("$TMPDIR", "${TMPDIR}"):
+        return True
     if t.startswith("~") or t.startswith("$HOME") or t.startswith("${HOME"):
         return True
     parts = [p for p in t.split("/") if p]
@@ -51,11 +54,13 @@ def _is_dangerous_rm_target(raw_target: str) -> bool:
         return True
     if t == ".git" or t.startswith(".git/") or t.endswith("/.git"):
         return True
-    if t.startswith("/"):
-        # Allow only subpaths strictly inside /tmp/ or /private/tmp/
-        for safe_prefix in ("/tmp/", "/private/tmp/"):
-            if t.startswith(safe_prefix) and len(t) > len(safe_prefix):
+    for safe_prefix in _SAFE_TEMP_PREFIXES:
+        if t.startswith(safe_prefix):
+            rest = t[len(safe_prefix):].strip("/")
+            if rest and rest not in ("*", ".", ".."):
                 return False
+            return True
+    if t.startswith("/"):
         return True
     return False
 
@@ -87,29 +92,208 @@ def _unwrap_cmd_prefix(tokens: list[str]) -> list[str]:
     return tokens[i:]
 
 
-def _is_dangerous_shell_command(cmd: str) -> bool:
-    """Detect destructive shell commands using whole-string backstops plus token-aware parsing."""
+def _split_shell_commands(cmd: str) -> list[str]:
+    """Split a shell command string on top-level operators (||, &&, ;, |, &, newline) respecting quotes and grouping."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    paren_depth = 0
+    i = 0
+    n = len(cmd)
+
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if ch == "(":
+                paren_depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if paren_depth == 0:
+                # Preserve fd redirections like 2>&1 or >&2
+                if ch == "&" and i > 0 and cmd[i - 1] in (">", "<"):
+                    buf.append(ch)
+                    i += 1
+                    continue
+                if ch in (";", "\n"):
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append(seg)
+                    buf = []
+                    i += 1
+                    continue
+                if ch in ("|", "&"):
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append(seg)
+                    buf = []
+                    if i + 1 < n and cmd[i + 1] == ch:
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+        buf.append(ch)
+        i += 1
+
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _extract_shell_substitutions(cmd: str) -> list[str]:
+    """Extract inner commands from $(...), <(...), and `...` outside single quotes."""
+    subs: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(cmd)
+
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single:
+            if ch == "`":
+                j = i + 1
+                esc_bt = False
+                while j < n:
+                    if esc_bt:
+                        esc_bt = False
+                    elif cmd[j] == "\\":
+                        esc_bt = True
+                    elif cmd[j] == "`":
+                        break
+                    j += 1
+                inner = cmd[i + 1 : j].strip()
+                if inner:
+                    subs.append(inner)
+                i = j + 1
+                continue
+            if (ch == "$" or (ch in ("<", ">") and not in_double)) and i + 1 < n and cmd[i + 1] == "(":
+                depth = 1
+                j = i + 2
+                s_q = False
+                d_q = False
+                esc_p = False
+                while j < n and depth > 0:
+                    c2 = cmd[j]
+                    if esc_p:
+                        esc_p = False
+                    elif c2 == "\\" and not s_q:
+                        esc_p = True
+                    elif c2 == "'" and not d_q:
+                        s_q = not s_q
+                    elif c2 == '"' and not s_q:
+                        d_q = not d_q
+                    elif not s_q and not d_q:
+                        if c2 == "(":
+                            depth += 1
+                        elif c2 == ")":
+                            depth -= 1
+                    j += 1
+                inner = cmd[i + 2 : j - 1 if depth == 0 else j].strip()
+                if inner:
+                    subs.append(inner)
+                i = j
+                continue
+        i += 1
+    return subs
+
+
+def _check_shell_ast(cmd: str, depth: int = 0) -> bool:
+    """Recursively detect destructive shell commands across subshells, substitutions, bash -c, and eval."""
+    if depth > _MAX_SHELL_PARSE_DEPTH or not cmd.strip():
+        return False
     if DANGEROUS_SHELL_RE.search(cmd):
         return True
-    if _BACKSTOP_GIT_RE.search(cmd):
-        return True
-    for rm_m in _BACKSTOP_RM_RE.finditer(cmd):
-        t_backstop = rm_m.group(1).strip("\"'")
-        # Only trigger whole-string rm backstop on root/home/parent/.git targets so `echo rm -rf .` stays allowed
-        if t_backstop != "." and t_backstop != "./" and _is_dangerous_rm_target(t_backstop):
+    for sub in _extract_shell_substitutions(cmd):
+        if _check_shell_ast(sub, depth + 1):
             return True
-    for raw_seg in _CMD_SPLIT_RE.split(cmd):
+
+    for raw_seg in _split_shell_commands(cmd):
         seg = raw_seg.strip()
-        while seg.startswith(("$(", "(", "{")):
-            seg = seg[2:].lstrip() if seg.startswith("$(") else seg[1:].lstrip()
-        seg = seg.rstrip(")}").strip()
         if not seg:
             continue
+        # Unwrap subshell `( ... )` or brace group `{ ...; }` recursively
+        if (seg.startswith("(") and seg.endswith(")")) or (seg.startswith("{") and seg.endswith("}")):
+            inner = seg[1:-1].strip().rstrip(";").strip()
+            if inner and _check_shell_ast(inner, depth + 1):
+                return True
+            continue
+        if seg.startswith(("{", "(")):
+            seg = seg[1:].lstrip()
+        if seg.endswith(("}", ")")):
+            seg = seg[:-1].rstrip()
+        if not seg:
+            continue
+
         tokens = _unwrap_cmd_prefix(_tokenize_segment(seg))
         if not tokens:
             continue
         head = os.path.basename(tokens[0]).lower()
         args = tokens[1:]
+
+        if head in _SHELL_INTERPRETERS:
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a == "--":
+                    break
+                if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
+                    if i + 1 < len(args) and _check_shell_ast(args[i + 1], depth + 1):
+                        return True
+                    break
+                i += 1
+            continue
+
+        if head == "eval":
+            eval_str = " ".join(args).strip()
+            if eval_str and _check_shell_ast(eval_str, depth + 1):
+                return True
+            continue
 
         if head == "git":
             idx = 0
@@ -127,7 +311,7 @@ def _is_dangerous_shell_command(cmd: str) -> bool:
                     return True
             elif subcmd == "push":
                 for a in subargs:
-                    if a == "--force" or a == "--delete":
+                    if a in ("--force", "--delete", "--mirror"):
                         return True
                     if a.startswith("-") and not a.startswith("--") and ("f" in a[1:] or "d" in a[1:]):
                         return True
@@ -154,6 +338,34 @@ def _is_dangerous_shell_command(cmd: str) -> bool:
                             has_x = True
                 if has_f and has_d and has_x:
                     return True
+            elif subcmd == "branch":
+                has_d = False
+                has_f = False
+                for a in subargs:
+                    if a == "--":
+                        break
+                    if a == "--delete":
+                        has_d = True
+                    elif a == "--force":
+                        has_f = True
+                    elif a.startswith("-") and not a.startswith("--"):
+                        flags = a[1:]
+                        if "D" in flags:
+                            return True
+                        if "d" in flags:
+                            has_d = True
+                        if "f" in flags:
+                            has_f = True
+                if has_d and has_f:
+                    return True
+            elif subcmd == "checkout":
+                positional = [a for a in subargs if a != "--" and not a.startswith("-")]
+                if any(p in (".", "./") for p in positional):
+                    return True
+            elif subcmd == "restore":
+                positional = [a for a in subargs if a != "--" and not a.startswith("-")]
+                if any(p in (".", "./") for p in positional):
+                    return True
 
         elif head == "rm":
             has_r = False
@@ -179,7 +391,22 @@ def _is_dangerous_shell_command(cmd: str) -> bool:
                     targets.append(tok)
             if has_r and has_f and any(_is_dangerous_rm_target(t) for t in targets):
                 return True
+
+        elif head == "find":
+            if "-delete" in args:
+                roots: list[str] = []
+                for tok in args:
+                    if tok.startswith("-") or tok in ("(", ")", "!", ","):
+                        break
+                    roots.append(tok)
+                if not roots or any(_is_dangerous_rm_target(r) for r in roots):
+                    return True
     return False
+
+
+def _is_dangerous_shell_command(cmd: str) -> bool:
+    """Detect destructive shell commands using quote-aware, recursive shell parsing."""
+    return _check_shell_ast(cmd, depth=0)
 SENSITIVE_FILE_BASENAMES = {
     ".env",
     "id_rsa",

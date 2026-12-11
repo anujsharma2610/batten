@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .config import load_batten_config
+
 HIGH_RISK_PATTERNS = (
     "auth",
     "security",
@@ -32,6 +34,8 @@ HIGH_RISK_PATTERNS = (
     ".pre-commit-hooks.yaml",
     "skills-lock.json",
     ".batten/skill-policy.json",
+    ".batten/config.json",
+    "batten/invariants/",
 )
 
 CRITICAL_RISK_PATTERNS = (
@@ -160,27 +164,40 @@ def _path_matches_risk_pattern(rel_path: str, pat: str) -> bool:
     if pat_low.endswith("s") and len(pat_low) > 2:
         accepted.add(pat_low[:-1])
     for part in norm.split("/"):
-        camel_split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", part)
-        camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", camel_split)
-        camel_split = re.sub(r"([A-Za-z])([0-9])", r"\1_\2", camel_split)
-        camel_split = re.sub(r"([0-9])([A-Za-z])", r"\1_\2", camel_split)
-        tokens = [t for t in re.split(r"[^a-z0-9]+", camel_split.lower()) if t]
-        if any(t in accepted for t in tokens):
-            return True
-        if any((tokens[i] + tokens[i + 1]) in accepted for i in range(len(tokens) - 1)):
-            return True
+        for word in (w for w in re.split(r"[^A-Za-z0-9]+", part) if w):
+            if word.lower() in accepted:
+                return True
+            camel_split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", word)
+            camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", camel_split)
+            camel_split = re.sub(r"([A-Za-z])([0-9])", r"\1_\2", camel_split)
+            camel_split = re.sub(r"([0-9])([A-Za-z])", r"\1_\2", camel_split)
+            subtokens = [t for t in camel_split.lower().split("_") if t]
+            if any(t in accepted for t in subtokens):
+                return True
+            if any((subtokens[i] + subtokens[i + 1]) in accepted for i in range(len(subtokens) - 1)):
+                return True
     return False
 
 
-def classify_risk_tier(changed_files: list[str]) -> str:
-    """Linear-style risk-tiered review classification over ALL changed files."""
+def classify_risk_tier(changed_files: list[str], root: Path | None = None) -> str:
+    """Linear-style risk-tiered review classification over ALL changed files (with optional .batten/config.json overrides)."""
     if not changed_files:
         return "low"
+    extra_critical: list[str] = []
+    extra_high: list[str] = []
+    if root is not None:
+        cfg, _ = load_batten_config(root)
+        overrides = cfg.get("risk_tier_overrides", {})
+        if isinstance(overrides, dict):
+            extra_critical = list(overrides.get("critical", []))
+            extra_high = list(overrides.get("high", []))
+    critical_pats = tuple(CRITICAL_RISK_PATTERNS) + tuple(extra_critical)
+    high_pats = tuple(HIGH_RISK_PATTERNS) + tuple(extra_high)
     for f in changed_files:
-        if any(_path_matches_risk_pattern(f, pat) for pat in CRITICAL_RISK_PATTERNS):
+        if any(_path_matches_risk_pattern(f, pat) for pat in critical_pats):
             return "critical"
     for f in changed_files:
-        if any(_path_matches_risk_pattern(f, pat) for pat in HIGH_RISK_PATTERNS):
+        if any(_path_matches_risk_pattern(f, pat) for pat in high_pats):
             return "high"
     lower_files = [f.replace("\\", "/").lower() for f in changed_files]
     if all(f.endswith((".md", ".txt", ".json")) or "/tests/" in f or f.startswith("tests/") for f in lower_files):
@@ -292,7 +309,7 @@ def collect_evidence(
     if mutated_during_run:
         gaps.append("Repository or working-tree state mutated during verification commands; re-run checks on a clean snapshot.")
 
-    risk_tier = classify_risk_tier(changed_files)
+    risk_tier = classify_risk_tier(changed_files, root=root)
 
     if not checks:
         gaps.append("No automated verifier commands were executed during collection.")
@@ -390,7 +407,7 @@ def verify_evidence(
             errors.append(
                 f"diff_sha256 mismatch: bundle={data['diff_sha256'][:12]} != current={current_digest[:12]} (code changed after verification)."
             )
-        live_risk_tier = classify_risk_tier(live_changed)
+        live_risk_tier = classify_risk_tier(live_changed, root=root)
         if data["risk_tier"] != live_risk_tier:
             errors.append(
                 f"risk_tier mismatch: bundle claimed '{data['risk_tier']}', live diff classifies as '{live_risk_tier}'."

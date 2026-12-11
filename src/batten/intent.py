@@ -9,10 +9,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 from .context import _fence_open_marker, _is_fence_close, normalize_text
+from .findings import make_verifier_result
 
 VALID_INTENT_STATUSES = {"active", "draft", "superseded", "deprecated"}
 INTENT_ID_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+$")
@@ -49,6 +51,14 @@ def _build_fence_mask(lines: list[str]) -> list[bool]:
     return mask
 
 
+def _unquote_yaml_scalar(val: str) -> str:
+    """Strip outer matching YAML quotes without mangling unquoted values that end with a quote (e.g. cmd: ... -c "ok")."""
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1]
+    return s
+
+
 def _parse_intent_frontmatter(md_path: Path) -> tuple[dict[str, Any] | None, str, list[str]]:
     """Parse YAML frontmatter supporting inline lists and multiline '- item' lists."""
     text = normalize_text(md_path.read_text(encoding="utf-8"))
@@ -72,7 +82,7 @@ def _parse_intent_frontmatter(md_path: Path) -> tuple[dict[str, Any] | None, str
             continue
         stripped = raw.lstrip()
         if stripped.startswith("- ") and list_key is not None:
-            fm.setdefault(list_key, []).append(stripped[2:].strip().strip("\"'"))
+            fm.setdefault(list_key, []).append(_unquote_yaml_scalar(stripped[2:]))
             continue
         list_key = None
         if ":" not in raw:
@@ -89,9 +99,9 @@ def _parse_intent_frontmatter(md_path: Path) -> tuple[dict[str, Any] | None, str
             list_key = k
         elif v.startswith("[") and v.endswith("]"):
             inner = v[1:-1].strip()
-            fm[k] = [item.strip().strip("\"'") for item in inner.split(",") if item.strip()] if inner else []
+            fm[k] = [_unquote_yaml_scalar(item) for item in inner.split(",") if item.strip()] if inner else []
         else:
-            fm[k] = v.strip("\"'")
+            fm[k] = _unquote_yaml_scalar(v)
 
     body = "\n".join(lines[end_idx + 1 :]).strip()
     return fm, body, errors
@@ -210,6 +220,7 @@ def load_invariants(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
         status = str(fm.get("status", "")).lower()
         applies_to = fm.get("applies_to", [])
         verify_list = fm.get("verify", [])
+        verify_deps = fm.get("verify_deps", [])
         verify_cwd = str(fm.get("verify_cwd", "") or "").strip()
         superseded_by = str(fm.get("superseded_by", "") or "")
 
@@ -226,6 +237,9 @@ def load_invariants(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
         if not isinstance(verify_list, list):
             errors.append(f"{rel}: 'verify' must be a list of executable test/sensor targets")
             verify_list = []
+        if not isinstance(verify_deps, list):
+            errors.append(f"{rel}: 'verify_deps' must be a list of repo-relative file paths or globs")
+            verify_deps = []
         if status == "active":
             if _has_bare_inferred(body):
                 errors.append(f"{rel}: '[inferred]' claim forbidden in active invariant")
@@ -250,6 +264,7 @@ def load_invariants(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
             "status": status,
             "applies_to": applies_to if isinstance(applies_to, list) else [],
             "verify": verify_list,
+            "verify_deps": verify_deps,
             "verify_cwd": verify_cwd,
             "superseded_by": superseded_by,
             "anchors": sorted(_extract_heading_slugs(body)),
@@ -520,6 +535,13 @@ def check_invariants(
             if err:
                 errors.append(err)
 
+        for dep in inv.get("verify_deps", []):
+            dep_clean = str(dep).strip()
+            if not dep_clean or Path(dep_clean).is_absolute() or ".." in Path(dep_clean).parts:
+                errors.append(f"{inv['file']}: verify_deps entry '{dep}' must be a repo-relative path or glob")
+                continue
+            unmatched_globs.append((inv, f"verify_deps:{dep_clean}", _glob_to_regex(dep_clean)))
+
         for g in inv["applies_to"]:
             unmatched_globs.append((inv, g, _glob_to_regex(g)))
 
@@ -584,9 +606,15 @@ def check_invariants(
                 )
 
     for inv, g, _ in unmatched_globs:
-        errors.append(
-            f"{inv['file']}: active invariant '{inv['id']}' applies_to glob '{g}' matches 0 files in repo. Fix: update applies_to globs or deprecate/supersede the invariant."
-        )
+        if g.startswith("verify_deps:"):
+            dep_pat = g[len("verify_deps:") :]
+            errors.append(
+                f"{inv['file']}: active invariant '{inv['id']}' verify_deps '{dep_pat}' matches 0 files in repo. Fix: update verify_deps or restore the verifier file."
+            )
+        else:
+            errors.append(
+                f"{inv['file']}: active invariant '{inv['id']}' applies_to glob '{g}' matches 0 files in repo. Fix: update applies_to globs or deprecate/supersede the invariant."
+            )
 
     return errors
 
@@ -846,6 +874,9 @@ def resolve_context_invariants(
             if any(_glob_matches(norm_rel, g) for g in inv["applies_to"]):
                 matched_ids.add(inv["id"])
                 continue
+            if any(_glob_matches(norm_rel, d) for d in inv.get("verify_deps", [])):
+                matched_ids.add(inv["id"])
+                continue
             for v in inv["verify"]:
                 if not v.startswith("cmd:") and _strip_dot_slash(v.split("::", 1)[0]) == norm_rel:
                     matched_ids.add(inv["id"])
@@ -903,20 +934,56 @@ _EXACT_UNITTEST_RUNNER = (
 )
 
 
-def run_bound_invariant_verifiers_detailed(
+def detect_verifier_modifications(
+    invariants: dict[str, dict[str, Any]],
+    changeset: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """Detect changes to invariant contracts, bound verify targets, or verify_deps files in a changeset."""
+    if not changeset:
+        return []
+    changed = [_strip_dot_slash(p.replace("\\", "/")) for p in changeset.get("all_changed", []) if p]
+    if not changed:
+        return []
+    mods: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(inv_id: str, path: str, kind: str) -> None:
+        key = (inv_id, path, kind)
+        if key not in seen:
+            seen.add(key)
+            mods.append({"invariant_id": inv_id, "path": path, "kind": kind})
+
+    for rel in sorted(set(changed)):
+        matched_contract = False
+        for inv in invariants.values():
+            if rel == _strip_dot_slash(inv["file"]):
+                _add(inv["id"], rel, "invariant_contract")
+                matched_contract = True
+            for v in inv.get("verify", []):
+                if not v.startswith("cmd:") and _strip_dot_slash(v.split("::", 1)[0]) == rel:
+                    _add(inv["id"], rel, "verify_target")
+            for dep in inv.get("verify_deps", []):
+                if _glob_matches(rel, str(dep)):
+                    _add(inv["id"], rel, "verify_dep")
+        if not matched_contract and rel.startswith("batten/invariants/"):
+            _add("", rel, "invariant_contract")
+    return mods
+
+
+def run_bound_invariant_verifiers_report(
     root: Path,
     paths: list[str] | None = None,
     diff_ref: str | None = None,
     preloaded_invariants: dict[str, dict[str, Any]] | None = None,
     preloaded_changeset: dict[str, Any] | None = None,
-) -> tuple[list[str], int]:
-    """Execute bound verify: targets serially with BATTEN_CHANGESET_FILE and normalized timeout/spawn errors."""
+) -> tuple[list[str], int, list[dict[str, Any]]]:
+    """Execute bound verify: targets serially and return (errors, verifiers_run, verifier_results)."""
     if preloaded_changeset is not None:
         changeset = preloaded_changeset
     else:
         changeset, cs_err = resolve_git_changeset(root, diff_ref)
         if cs_err:
-            return [cs_err], 0
+            return [cs_err], 0, []
     _, matched = resolve_context_invariants(
         root,
         paths=paths,
@@ -925,6 +992,7 @@ def run_bound_invariant_verifiers_detailed(
         preloaded_changeset=changeset,
     )
     errors: list[str] = []
+    results: list[dict[str, Any]] = []
     seen_targets: set[tuple[str, str]] = set()
     verifiers_run = 0
     changeset_file: Path | None = None
@@ -946,14 +1014,17 @@ def run_bound_invariant_verifiers_detailed(
             if changeset.get("head_sha"):
                 run_env["BATTEN_HEAD_SHA"] = str(changeset["head_sha"])
         except OSError as exc:
-            return [f"failed to write BATTEN_CHANGESET_FILE: {exc}"], 0
+            return [f"failed to write BATTEN_CHANGESET_FILE: {exc}"], 0, []
 
     try:
         for inv in matched:
             run_cwd, cwd_err = _validate_verify_cwd(root, inv["file"], inv.get("verify_cwd", ""))
             if cwd_err or run_cwd is None:
-                errors.append(cwd_err or f"{inv['file']}: invalid verify_cwd")
+                msg = cwd_err or f"{inv['file']}: invalid verify_cwd"
+                errors.append(msg)
+                results.append(make_verifier_result(inv["id"], inv.get("verify_cwd", ""), "error", excerpt=msg))
                 continue
+            cwd_label = inv.get("verify_cwd", "")
             for target in inv["verify"]:
                 dedup_key = (str(run_cwd), target)
                 if dedup_key in seen_targets:
@@ -962,6 +1033,7 @@ def run_bound_invariant_verifiers_detailed(
                 if target.startswith("cmd:"):
                     cmd_str = target[4:].strip()
                     verifiers_run += 1
+                    t0 = time.monotonic()
                     try:
                         proc = subprocess.run(
                             cmd_str,
@@ -973,41 +1045,60 @@ def run_bound_invariant_verifiers_detailed(
                             timeout=180,
                         )
                     except subprocess.TimeoutExpired:
-                        errors.append(f"invariant {inv['id']}: verify command timed out after 180s [{cmd_str}]")
+                        dur_ms = int((time.monotonic() - t0) * 1000)
+                        msg = f"invariant {inv['id']}: verify command timed out after 180s [{cmd_str}]"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "timeout", duration_ms=dur_ms, excerpt=msg, cwd=cwd_label))
                         continue
                     except OSError as exc:
-                        errors.append(f"invariant {inv['id']}: failed to launch verify command ({exc}) [{cmd_str}]")
+                        dur_ms = int((time.monotonic() - t0) * 1000)
+                        msg = f"invariant {inv['id']}: failed to launch verify command ({exc}) [{cmd_str}]"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "error", duration_ms=dur_ms, excerpt=msg, cwd=cwd_label))
                         continue
+                    dur_ms = int((time.monotonic() - t0) * 1000)
                     if proc.returncode != 0:
                         excerpt = _format_failure_excerpt(proc.stdout or "", proc.stderr or "")
-                        cwd_note = f" in {inv['verify_cwd']}" if inv.get("verify_cwd") else ""
+                        cwd_note = f" in {cwd_label}" if cwd_label else ""
                         msg = f"invariant {inv['id']}: verify command failed (exit {proc.returncode}) [{cmd_str}{cwd_note}]"
                         if excerpt:
                             msg += f"\n{excerpt}"
                         errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "fail", exit_code=proc.returncode, duration_ms=dur_ms, excerpt=excerpt, cwd=cwd_label))
+                    else:
+                        results.append(make_verifier_result(inv["id"], target, "pass", exit_code=0, duration_ms=dur_ms, cwd=cwd_label))
                 elif "::" in target and target.split("::", 1)[0].endswith(".py"):
                     file_part, test_name = target.split("::", 1)
                     fp = root / file_part
                     if not fp.is_file():
-                        errors.append(f"invariant {inv['id']}: bound test file not found '{file_part}'")
+                        msg = f"invariant {inv['id']}: bound test file not found '{file_part}'"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "error", excerpt=msg, cwd=cwd_label))
                         continue
                     matches, parse_err = _resolve_python_unittest_targets(fp, test_name)
                     if parse_err:
-                        errors.append(f"invariant {inv['id']}: {parse_err}")
+                        msg = f"invariant {inv['id']}: {parse_err}"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "error", excerpt=msg, cwd=cwd_label))
                         continue
                     if not matches:
-                        errors.append(f"invariant {inv['id']}: bound test symbol '{test_name}' not found in '{file_part}'")
+                        msg = f"invariant {inv['id']}: bound test symbol '{test_name}' not found in '{file_part}'"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "error", excerpt=msg, cwd=cwd_label))
                         continue
                     if len(matches) > 1:
-                        errors.append(
+                        msg = (
                             f"invariant {inv['id']}: ambiguous bound test symbol '{test_name}' in '{file_part}' "
                             f"(matches {matches}; qualify as ClassName.method)"
                         )
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "error", excerpt=msg, cwd=cwd_label))
                         continue
                     exact_id = matches[0]
                     cmd_list = [sys.executable, "-c", _EXACT_UNITTEST_RUNNER, str(fp), exact_id, str(root)]
                     cmd_display = f"{sys.executable} -m unittest {exact_id} ({file_part})"
                     verifiers_run += 1
+                    t0 = time.monotonic()
                     try:
                         proc = subprocess.run(
                             cmd_list,
@@ -1018,11 +1109,18 @@ def run_bound_invariant_verifiers_detailed(
                             timeout=180,
                         )
                     except subprocess.TimeoutExpired:
-                        errors.append(f"invariant {inv['id']}: bound test '{target}' timed out after 180s [{cmd_display}]")
+                        dur_ms = int((time.monotonic() - t0) * 1000)
+                        msg = f"invariant {inv['id']}: bound test '{target}' timed out after 180s [{cmd_display}]"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "timeout", duration_ms=dur_ms, excerpt=msg, cwd=cwd_label))
                         continue
                     except OSError as exc:
-                        errors.append(f"invariant {inv['id']}: failed to launch bound test '{target}' ({exc})")
+                        dur_ms = int((time.monotonic() - t0) * 1000)
+                        msg = f"invariant {inv['id']}: failed to launch bound test '{target}' ({exc})"
+                        errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "error", duration_ms=dur_ms, excerpt=msg, cwd=cwd_label))
                         continue
+                    dur_ms = int((time.monotonic() - t0) * 1000)
                     stderr = proc.stderr or ""
                     stdout = proc.stdout or ""
                     if re.search(r"\b(skipped|expected failures|unexpected successes)=", stderr):
@@ -1034,22 +1132,46 @@ def run_bound_invariant_verifiers_detailed(
                         if excerpt:
                             msg += f"\n{excerpt}"
                         errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "fail", exit_code=proc.returncode, duration_ms=dur_ms, excerpt=excerpt, cwd=cwd_label))
                     elif proc.returncode != 0 or "Ran 0 tests" in stderr:
                         excerpt = _format_failure_excerpt(stdout, stderr)
                         msg = f"invariant {inv['id']}: bound test '{target}' failed or ran 0 tests [{cmd_display}]"
                         if excerpt:
                             msg += f"\n{excerpt}"
                         errors.append(msg)
+                        results.append(make_verifier_result(inv["id"], target, "fail", exit_code=proc.returncode, duration_ms=dur_ms, excerpt=excerpt, cwd=cwd_label))
+                    else:
+                        results.append(make_verifier_result(inv["id"], target, "pass", exit_code=0, duration_ms=dur_ms, cwd=cwd_label))
                 else:
-                    errors.append(
+                    msg = (
                         f"invariant {inv['id']}: bound verify target '{target}' is not executable (use 'tests/file.py::test_name' or 'cmd: <command>')"
                     )
+                    errors.append(msg)
+                    results.append(make_verifier_result(inv["id"], target, "error", excerpt=msg, cwd=cwd_label))
     finally:
         if changeset_file is not None:
             try:
                 changeset_file.unlink(missing_ok=True)
             except OSError:
                 pass
+    return errors, verifiers_run, results
+
+
+def run_bound_invariant_verifiers_detailed(
+    root: Path,
+    paths: list[str] | None = None,
+    diff_ref: str | None = None,
+    preloaded_invariants: dict[str, dict[str, Any]] | None = None,
+    preloaded_changeset: dict[str, Any] | None = None,
+) -> tuple[list[str], int]:
+    """Execute bound verify: targets serially with BATTEN_CHANGESET_FILE and normalized timeout/spawn errors."""
+    errors, verifiers_run, _ = run_bound_invariant_verifiers_report(
+        root,
+        paths=paths,
+        diff_ref=diff_ref,
+        preloaded_invariants=preloaded_invariants,
+        preloaded_changeset=preloaded_changeset,
+    )
     return errors, verifiers_run
 
 
@@ -1059,7 +1181,7 @@ def run_bound_invariant_verifiers(
     diff_ref: str | None = None,
 ) -> list[str]:
     """Execute bound verify: tests/commands for all matching active invariants (fails on skipped or non-executable targets)."""
-    errors, _ = run_bound_invariant_verifiers_detailed(root, paths=paths, diff_ref=diff_ref)
+    errors, _, _ = run_bound_invariant_verifiers_report(root, paths=paths, diff_ref=diff_ref)
     return errors
 
 
