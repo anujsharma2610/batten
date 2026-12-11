@@ -5,6 +5,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -15,54 +16,141 @@ VALID_PHASES = {"pre_shell", "pre_write", "post_edit", "pre_stop", "git_pre_comm
 VALID_TARGETS = {"claude", "codex", "gemini", "cursor", "copilot", "windsurf", "kiro", "git"}
 
 DANGEROUS_SHELL_RE = re.compile(
-    r"(\bgit\s+reset\s+--hard\b|\b(?:curl|wget)\s+[^|]+\|\s*(?:ba)?sh\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+migrate\s+reset\b)",
+    r"(\b(?:curl|wget)\s+[^|]+\|\s*(?:sudo\s+)?(?:ba)?sh\b|\bdd\s+if=|\bmkfs\.|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|\n]*--force-reset)\b)",
     re.IGNORECASE,
 )
-_GIT_PUSH_FORCE_RE = re.compile(
-    r"\bgit\s+push\b[^;&|\n]*(?:(?<!\S)--force(?![-\w])|(?<!\S)-[a-zA-Z]*f[a-zA-Z]*(?!\S)|(?<!\S)\+[^\s;&|]+)",
-    re.IGNORECASE,
-)
-_GIT_CLEAN_FDX_RE = re.compile(
-    r"\bgit\s+clean\b[^;&|\n]*(?:(?<!\S)-[a-zA-Z]*f[a-zA-Z]*d[a-zA-Z]*x|(?<!\S)-[a-zA-Z]*f[a-zA-Z]*x[a-zA-Z]*d|(?<!\S)-[a-zA-Z]*d[a-zA-Z]*f[a-zA-Z]*x|(?<!\S)-[a-zA-Z]*d[a-zA-Z]*x[a-zA-Z]*f|(?<!\S)-[a-zA-Z]*x[a-zA-Z]*f[a-zA-Z]*d|(?<!\S)-[a-zA-Z]*x[a-zA-Z]*d[a-zA-Z]*f)",
-    re.IGNORECASE,
-)
-_RM_CMD_SEGMENT_RE = re.compile(r"\brm\b([^;&|\n]*)", re.IGNORECASE)
-_RM_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "~/*", ".", "./", "*", ".."}
+_CMD_SPLIT_RE = re.compile(r"(?:\|\||&&|[;|\n])")
+_RM_EXACT_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "~/*", ".", "./", "*", "..", ".git", "./.git"}
+_GIT_GLOBAL_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+
+
+def _is_dangerous_rm_target(raw_target: str) -> bool:
+    t = raw_target.strip("\"'")
+    if not t:
+        return False
+    if t in _RM_EXACT_DANGEROUS_TARGETS:
+        return True
+    if t.startswith("~") or t.startswith("$HOME") or t.startswith("${HOME}"):
+        return True
+    parts = [p for p in t.split("/") if p]
+    if ".." in parts:
+        return True
+    if t == ".git" or t.startswith(".git/") or t.endswith("/.git"):
+        return True
+    if t.startswith("/"):
+        # Allow only subpaths strictly inside /tmp/ or /private/tmp/
+        for safe_prefix in ("/tmp/", "/private/tmp/"):
+            if t.startswith(safe_prefix) and len(t) > len(safe_prefix):
+                return False
+        return True
+    return False
+
+
+def _tokenize_segment(seg: str) -> list[str]:
+    try:
+        return shlex.split(seg, posix=True)
+    except ValueError:
+        return seg.split()
+
+
+def _unwrap_cmd_prefix(tokens: list[str]) -> list[str]:
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in {"sudo", "command", "env", "nohup"}:
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                i += 1
+            continue
+        if "=" in tok and not tok.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            i += 1
+            continue
+        break
+    return tokens[i:]
 
 
 def _is_dangerous_shell_command(cmd: str) -> bool:
-    """Detect common destructive shell commands while permitting safe workflows like --force-with-lease."""
+    """Detect destructive shell commands using token-aware parsing while allowing safe workflows like --force-with-lease."""
     if DANGEROUS_SHELL_RE.search(cmd):
         return True
-    if _GIT_PUSH_FORCE_RE.search(cmd):
-        return True
-    if _GIT_CLEAN_FDX_RE.search(cmd):
-        return True
-    for m in _RM_CMD_SEGMENT_RE.finditer(cmd):
-        tokens = m.group(1).split()
-        has_r = False
-        has_f = False
-        targets: list[str] = []
-        parsing_opts = True
-        for tok in tokens:
-            if parsing_opts and tok == "--":
-                parsing_opts = False
+    for raw_seg in _CMD_SPLIT_RE.split(cmd):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        tokens = _unwrap_cmd_prefix(_tokenize_segment(seg))
+        if not tokens:
+            continue
+        head = os.path.basename(tokens[0]).lower()
+        args = tokens[1:]
+
+        if head == "git":
+            idx = 0
+            while idx < len(args) and args[idx].startswith("-"):
+                opt = args[idx]
+                idx += 1
+                if opt in _GIT_GLOBAL_VALUE_OPTS and idx < len(args):
+                    idx += 1
+            if idx >= len(args):
                 continue
-            if parsing_opts and tok.startswith("--"): 
-                if tok == "--recursive":
-                    has_r = True
-                elif tok == "--force":
-                    has_f = True
-            elif parsing_opts and tok.startswith("-") and len(tok) > 1:
-                flags = tok[1:]
-                if "r" in flags or "R" in flags:
-                    has_r = True
-                if "f" in flags:
-                    has_f = True
-            else:
-                targets.append(tok.strip("\"'"))
-        if has_r and has_f and any(t in _RM_DANGEROUS_TARGETS for t in targets):
-            return True
+            subcmd = args[idx].lower()
+            subargs = args[idx + 1 :]
+            if subcmd == "reset":
+                if any(a == "--hard" for a in subargs):
+                    return True
+            elif subcmd == "push":
+                for a in subargs:
+                    if a == "--force" or a == "--delete":
+                        return True
+                    if a.startswith("-") and not a.startswith("--") and "f" in a[1:]:
+                        return True
+                    if a.startswith("+") and len(a) > 1:
+                        return True
+                    if a.startswith(":") and len(a) > 1:
+                        return True
+            elif subcmd == "clean":
+                has_f = False
+                has_d = False
+                has_x = False
+                for a in subargs:
+                    if a == "--":
+                        break
+                    if a == "--force":
+                        has_f = True
+                    elif a.startswith("-") and not a.startswith("--"):
+                        flags = a[1:]
+                        if "f" in flags:
+                            has_f = True
+                        if "d" in flags:
+                            has_d = True
+                        if "x" in flags or "X" in flags:
+                            has_x = True
+                if has_f and has_d and has_x:
+                    return True
+
+        elif head == "rm":
+            has_r = False
+            has_f = False
+            targets: list[str] = []
+            parsing_opts = True
+            for tok in args:
+                if parsing_opts and tok == "--":
+                    parsing_opts = False
+                    continue
+                if parsing_opts and tok.startswith("--"):
+                    if tok == "--recursive":
+                        has_r = True
+                    elif tok == "--force":
+                        has_f = True
+                elif parsing_opts and tok.startswith("-") and len(tok) > 1:
+                    flags = tok[1:]
+                    if "r" in flags or "R" in flags:
+                        has_r = True
+                    if "f" in flags:
+                        has_f = True
+                else:
+                    targets.append(tok)
+            if has_r and has_f and any(_is_dangerous_rm_target(t) for t in targets):
+                return True
     return False
 SENSITIVE_FILE_BASENAMES = {
     ".env",

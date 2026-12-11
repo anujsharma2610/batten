@@ -71,13 +71,21 @@ def run_check_suite(
         if diff_gate_err:
             verifiers_skipped_reason = diff_gate_err
         else:
-            v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
-                root,
-                diff_ref=norm_diff,
-                preloaded_invariants=invariants,
-                preloaded_changeset=preloaded_changeset,
-            )
-            errors.extend(v_errs)
+            if preloaded_changeset is None:
+                wt_changeset, wt_err = resolve_git_changeset(root, None)
+                if wt_err:
+                    verifiers_skipped_reason = wt_err
+                    errors.append(wt_err)
+                else:
+                    preloaded_changeset = wt_changeset
+            if verifiers_skipped_reason is None:
+                v_errs, verifiers_run = run_bound_invariant_verifiers_detailed(
+                    root,
+                    diff_ref=norm_diff,
+                    preloaded_invariants=invariants,
+                    preloaded_changeset=preloaded_changeset,
+                )
+                errors.extend(v_errs)
 
     return {
         "ok": not errors,
@@ -90,16 +98,18 @@ def run_check_suite(
 
 
 _NON_CODE_DOC_EXTS = {".md", ".mdx", ".txt", ".rst", ".json", ".yml", ".yaml", ".toml", ".ini", ".cfg"}
-_TEST_DIR_NAMES = {"test", "tests", "__tests__", "spec", "specs"}
+_TEST_DIR_NAMES = {"test", "tests", "__tests__", "spec", "specs", "e2e", "testing", "test_utils"}
 _TEST_FILENAME_RE = re.compile(
-    r"(?:^test_[^/]+\.py$|_test\.(?:py|go|rs)$|\.(?:test|spec)\.[a-z0-9]+$|(?:Test|Tests|Spec)\.(?:java|kt|scala|cs|swift)$)",
+    r"(?:^tests?\.py$|^conftest\.py$|^test_[^/]+\.py$|_test\.(?:py|go|rs)$|[.-](?:e2e-)?(?:test|spec)\.[a-z0-9]+$|\.cy\.[a-z0-9]+$|(?:Test|Tests|Spec)\.(?:java|kt|scala|cs|swift)$)",
     re.IGNORECASE,
 )
 
 
 def _is_test_file(rel_path: str) -> bool:
     """Return True if rel_path matches standard source test file/directory conventions (excludes docs)."""
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     if not norm:
         return False
     p = Path(norm)
@@ -112,7 +122,11 @@ def _is_test_file(rel_path: str) -> bool:
 
 def check_tests_not_weakened(root: Path, base_ref: str, head_ref: str | None = None) -> list[str]:
     """Scan git diff against base_ref (or base_ref..head_ref) for test-weakening anti-patterns (JS/TS/Python)."""
-    diff_cmd = ["git", "diff", "--unified=0", base_ref, head_ref] if head_ref else ["git", "diff", "--unified=0", base_ref]
+    diff_cmd = (
+        ["git", "diff", "--relative", "--unified=0", base_ref, head_ref]
+        if head_ref
+        else ["git", "diff", "--relative", "--unified=0", base_ref]
+    )
     proc = subprocess.run(
         diff_cmd,
         cwd=root,
