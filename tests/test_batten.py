@@ -3192,6 +3192,9 @@ class TestBattenV6(unittest.TestCase):
             "git config --global submodule.foo.update '!id'",
             "XDG_CONFIG_HOME=/tmp/x git status",
             "echo '[core]' >> $XDG_CONFIG_HOME/git/config",
+            "git config --global credential.https://github.com.helper '!id'",
+            "git config credential.https://github.com.helper '!id'",
+            "git -c credential.https://github.com.helper='!id' ls-remote https://github.com/a/b",
         ):
             self.assertIsNotNone(hooks._check_shell_command(cmd), f"B1 should block: {cmd}")
         for ok_cmd in (
@@ -3199,6 +3202,8 @@ class TestBattenV6(unittest.TestCase):
             "git -c core.pager='less -FRX' log",
             "git config get core.hooksPath",
             "git config --global pager.log false",
+            "git config --global credential.https://github.com.username alice",
+            "git config --global credential.https://github.com.helper osxkeychain",
             "cp .git/config /tmp/backup",
             "cp ~/.gitconfig /tmp/backup",
             "unset GIT_SSH_COMMAND",

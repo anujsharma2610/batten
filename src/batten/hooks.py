@@ -516,9 +516,13 @@ def _is_always_exec_git_key(k: str) -> bool:
     return False
 
 
+def _is_credential_helper_key(k: str) -> bool:
+    return k == "credential.helper" or (k.startswith("credential.") and k.endswith(".helper"))
+
+
 def _is_dangerous_git_config_key(key: str) -> bool:
     k = key.strip().lower()
-    if _is_always_exec_git_key(k) or k in _GIT_PAGER_EDITOR_KEYS or k.startswith("pager.") or k == "credential.helper":
+    if _is_always_exec_git_key(k) or k in _GIT_PAGER_EDITOR_KEYS or k.startswith("pager.") or _is_credential_helper_key(k):
         return True
     if k.startswith("alias.") or (k.startswith("submodule.") and k.endswith(".update")):
         return True
@@ -542,7 +546,7 @@ def _check_git_config_kv(key: str, val: str, source: str) -> str | None:
         return f"Blocked shell-executing git alias via {source} ('{key}')"
     if k.startswith("submodule.") and k.endswith(".update") and v.startswith("!"):
         return f"Blocked shell-executing git submodule update via {source} ('{key}')"
-    if k == "credential.helper":
+    if _is_credential_helper_key(k):
         if not v or re.fullmatch(r"[A-Za-z0-9_-]+", v):
             return None
         return f"Blocked executable git credential.helper via {source} ('{v}')"
