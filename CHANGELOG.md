@@ -2,6 +2,26 @@
 
 All notable changes to Batten are documented in this file.
 
+## [1.5.0] - 2026-12-11
+
+Hardened `shell-guard` with `git -c`/`GIT_*` command-execution checks and repo-configurable presets/deny rules, added diff-time + local role write-authority enforcement (`roles` + `builtin:role-guard`), expanded TS/Jest/Python test-weakening checks, added push-mode `diff_base` defaults and human-only `--ack-verifier-modified` in CI, unified the finding schema with `remediation`, restored Python 3.9 compatibility for macOS system Python, and deprecated `lease`, `handoff`, and `eval-gate`.
+
+### Added
+- **Repo-configurable `shell_guard` presets & custom `deny` rules (`.batten/config.json`):** Added built-in presets (`shared-checkout`, `ios-simulator`, `local-db`) and declarative custom `deny` rules (`id`, `reason`, `remediation`, `argv`/`script`, `any_args`, `unless_args`) evaluated inside the recursive AST walker (covering `npm run`/`yarn`/`pnpm`, `bash -c`, and unknown wrappers like `caffeinate`) with fail-closed config loading in `dispatch_hook`.
+- **Git command-execution hardening (`src/batten/hooks.py`):** Blocks `git -c`, `--config-env`, `GIT_*` environment variables (`GIT_SSH_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`/`KEY`/`VALUE`), and persistent `git config` writes for executable config keys (`core.sshCommand`, `core.fsmonitor`, `core.hooksPath`, `diff.external`, `core.askpass`, `alias.*=!...`, `*.textconv`, `filter.*`, `difftool.*`, `mergetool.*`, non-plain `credential.helper`), while allowlisting benign pager/editor values (`cat`, `true`, `less`, `:`).
+- **Role-based write-authority enforcement (`roles` + `builtin:role-guard`):** Added strict `.batten/config.json` `roles` (`authors`, `allow_write`, `deny_write`) schema validation, diff-time enforcement in `batten check --diff` (pinned against base-branch `roles` to prevent self-tampering), and a local `builtin:role-guard` `pre_write` hook supporting `--role`/`BATTEN_ROLE` across Claude, Gemini, and Codex (`apply_patch` `*** Add/Update/Delete File:` and `*** Move to:` headers). Explicitly rejects `builtin:role-guard` on `cursor` in `hooks.yaml`.
+- **Expanded TypeScript, Jest, and Python test-weakening checks (`src/batten/verify.py`):** Blocks `@ts-expect-error`, `eslint-disable-next-line`/`-line`, `--passWithNoTests`, `testPathIgnorePatterns` additions, `coverageThreshold` reductions, `tsconfig*.json` strictness regressions (`strict: false`, `noImplicitAny: false`, `skipLibCheck: true`), `pytest.skip(`, `@unittest.skip`, and `@unittest.skipUnless`; emits advisory warnings for `@pytest.mark.skipif` and `@unittest.skipIf`.
+- **Human-only `--ack-verifier-modified` / `BATTEN_ACK_VERIFIER_MODIFIED`:** Downgrades `verifier-modified` errors to annotated warnings when `fail_on_verifier_modified: true` is active without ever trusting commit trailers; wired through `batten check` and `action.yml` (`ack_verifier_modified`).
+- **CI push-mode `diff_base` auto-resolution (`action.yml`):** Automatically resolves `diff_base` from `github.event.before` on `push` events (failing closed on all-zero/empty SHAs on the default branch and falling back to `origin/<default_branch>` on new feature branches) so anti-tamper and diff checks run on direct-to-main workflows.
+- **Doctor `risk_tier_overrides` validation & `--shed` flag (`src/batten/doctor.py`):** Validates `risk_tier_overrides` globs (error on malformed patterns, warning on 0-match patterns) and moves harness-shedding diagnostics out of default `batten check` into `batten doctor --shed`.
+
+### Changed
+- **Unified finding schema (`src/batten/findings.py`, `src/batten/audit.py`):** Standardized findings across `check` and `audit` to include `path`, `code`, and `remediation` (preserving legacy `file` and `rule_id` keys in `audit --json` for backwards compatibility).
+- **Python 3.9 compatibility (`src/batten/rules.py`, `src/batten/bundle.py`):** Replaced `Path.write_text(..., newline="\n")` with `open(..., newline="\n")` so macOS `/usr/bin/python3` (3.9.6) can run `batten compile` and `batten bundle` cleanly.
+
+### Deprecated
+- **`batten lease`, `batten handoff`, and `batten eval-gate`:** Marked deprecated in v1.5.0 with stderr-only notices (and `[DEPRECATED in v1.5.0]` prefix on MCP `batten_lease`) ahead of removal in v2.0.0.
+
 ## [1.4.0] - 2026-12-11
 
 Structured typed findings & per-verifier telemetry, `verify_deps` & verifier anti-tamper detection, native path-scoped rule compilation for Cursor/Claude/Copilot/Kiro, a recursive quote-aware `shell-guard` parser, and a full human + AI-agent documentation overhaul.

@@ -5,7 +5,7 @@ branding:
   color: blue
 inputs:
   diff_base:
-    description: Git base ref for tests-not-weakened and diff-scoped checks (e.g. origin/main)
+    description: Git base ref for tests-not-weakened and diff-scoped checks (auto-resolved from PR base or push before SHA when omitted)
     required: false
     default: ""
   verify_invariants:
@@ -20,6 +20,10 @@ inputs:
     description: Output format for check and audit (github or text)
     required: false
     default: "github"
+  ack_verifier_modified:
+    description: Human-approved acknowledgement to downgrade verifier-modified errors to warnings (true or false)
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -31,6 +35,12 @@ runs:
         BATTEN_VERIFY_INVARIANTS: ${{ inputs.verify_invariants }}
         BATTEN_RUN_AUDIT: ${{ inputs.run_audit }}
         BATTEN_OUTPUT_FORMAT: ${{ inputs.output_format }}
+        BATTEN_ACK_VERIFIER_MODIFIED_INPUT: ${{ inputs.ack_verifier_modified }}
+        BATTEN_EVENT_NAME: ${{ github.event_name }}
+        BATTEN_REF: ${{ github.ref }}
+        BATTEN_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        BATTEN_PUSH_BEFORE: ${{ github.event.before }}
+        BATTEN_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         PYTHONUTF8: "1"
       run: |
         case "$BATTEN_VERIFY_INVARIANTS" in
@@ -44,6 +54,13 @@ runs:
           true|false) ;;
           *)
             echo "::error::Invalid run_audit input '$BATTEN_RUN_AUDIT' (expected 'true' or 'false')."
+            exit 1
+            ;;
+        esac
+        case "$BATTEN_ACK_VERIFIER_MODIFIED_INPUT" in
+          true|false) ;;
+          *)
+            echo "::error::Invalid ack_verifier_modified input '$BATTEN_ACK_VERIFIER_MODIFIED_INPUT' (expected 'true' or 'false')."
             exit 1
             ;;
         esac
@@ -61,12 +78,39 @@ runs:
           echo "::error::Python 3.10+ is required to run Batten."
           exit 1
         fi
+
+        ZERO_SHA="0000000000000000000000000000000000000000"
+        EFFECTIVE_DIFF_BASE="$BATTEN_DIFF_BASE"
+        if [ -z "$EFFECTIVE_DIFF_BASE" ]; then
+          if [ "$BATTEN_EVENT_NAME" = "pull_request" ] && [ -n "$BATTEN_PR_BASE_SHA" ]; then
+            EFFECTIVE_DIFF_BASE="$BATTEN_PR_BASE_SHA"
+          elif [ "$BATTEN_EVENT_NAME" = "push" ]; then
+            DEFAULT_BRANCH="${BATTEN_DEFAULT_BRANCH:-main}"
+            if [ -n "$BATTEN_PUSH_BEFORE" ] && [ "$BATTEN_PUSH_BEFORE" != "$ZERO_SHA" ]; then
+              EFFECTIVE_DIFF_BASE="$BATTEN_PUSH_BEFORE"
+            elif [ "$BATTEN_REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
+              echo "::error::Cannot resolve push diff_base on default branch '$DEFAULT_BRANCH' (before SHA is empty or all zeros). Fetch full history or pass diff_base explicitly."
+              exit 1
+            else
+              if git rev-parse --verify "origin/$DEFAULT_BRANCH" >/dev/null 2>&1; then
+                EFFECTIVE_DIFF_BASE="origin/$DEFAULT_BRANCH"
+              else
+                echo "::error::Cannot resolve push diff_base for new branch '$BATTEN_REF': 'origin/$DEFAULT_BRANCH' not found (use fetch-depth: 0 or pass diff_base explicitly)."
+                exit 1
+              fi
+            fi
+          fi
+        fi
+
         CHECK_ARGS=(check --output-format "$BATTEN_OUTPUT_FORMAT")
-        if [ -n "$BATTEN_DIFF_BASE" ]; then
-          CHECK_ARGS+=(--diff "$BATTEN_DIFF_BASE")
+        if [ -n "$EFFECTIVE_DIFF_BASE" ]; then
+          CHECK_ARGS+=(--diff "$EFFECTIVE_DIFF_BASE")
         fi
         if [ "$BATTEN_VERIFY_INVARIANTS" = "true" ]; then
           CHECK_ARGS+=(--verify-invariants)
+        fi
+        if [ "$BATTEN_ACK_VERIFIER_MODIFIED_INPUT" = "true" ]; then
+          CHECK_ARGS+=(--ack-verifier-modified)
         fi
         CHECK_RC=0
         "$PYTHON_BIN" "${{ github.action_path }}/bin/batten" "${CHECK_ARGS[@]}" || CHECK_RC=$?

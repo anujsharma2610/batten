@@ -153,7 +153,6 @@ def check_context(root: Path) -> tuple[list[str], list[str]]:
         elif normalize_text(agents_md.read_text(encoding="utf-8")) != expected:
             errors.append("AGENTS.md is out of sync with AGENTS.src.md; run 'batten compile'")
         comments = extract_rationale_comments(src_text)
-        upgrade_candidates = []
         seen_ids: set[str] = set()
         for idx, c in enumerate(comments, 1):
             missing = REQUIRED_RATIONALE_FIELDS - set(c.keys())
@@ -164,10 +163,6 @@ def check_context(root: Path) -> tuple[list[str], list[str]]:
                 if rid in seen_ids:
                     errors.append(f"AGENTS.src.md duplicate rule_id: {rid}")
                 seen_ids.add(rid)
-            if c.get("review_on") == "model_upgrade":
-                upgrade_candidates.append(rid or f"#{idx}")
-        if upgrade_candidates:
-            notes.append(f"harness-shedding candidates on next model upgrade: {', '.join(upgrade_candidates)}")
 
     if agents_md.exists():
         text = normalize_text(agents_md.read_text(encoding="utf-8"))

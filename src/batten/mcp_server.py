@@ -69,7 +69,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "batten_lease",
-        "description": "List, acquire, or release atomic local resource leases across Git worktrees.",
+        "description": "[DEPRECATED in v1.5.0] List, acquire, or release atomic local resource leases across Git worktrees.",
         "inputSchema": {
             "type": "object",
             "properties": {

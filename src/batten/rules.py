@@ -148,7 +148,8 @@ def compile_invariant_rules(
     written: list[str] = []
     for path, content in expected.items():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="\n")
+        with path.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
         written.append(path.relative_to(root).as_posix())
 
     # Prune stale Batten-owned rule files for removed/deprecated/superseded invariants

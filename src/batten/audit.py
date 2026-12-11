@@ -259,6 +259,21 @@ RULE_DEFAULT_LEVELS = {
     "BATTEN-AUDIT-UNINSPECTED": "warning",
     "BATTEN-SKILL-COLLISION": "warning",
 }
+RULE_REMEDIATIONS = {
+    "BATTEN-SEC-001": "Remove remote pipe-to-shell commands; pin and verify local scripts instead.",
+    "BATTEN-SEC-002": "Remove direct reads/writes of credential paths (.env, ~/.ssh, .aws/credentials).",
+    "BATTEN-SEC-003": "Remove hardcoded secret env-var references or move documentation notes out of executable files.",
+    "BATTEN-SEC-004": "Remove prompt-injection phrasing from governed instructions or skill files.",
+    "BATTEN-SEC-005": "Strip hidden zero-width or bidirectional Unicode characters from the file.",
+    "BATTEN-SEC-006": "Replace symlinks with regular files inside governed skill, hook, and doc paths.",
+    "BATTEN-SEC-007": "Declare an explicit 'allowed-tools' scope in SKILL.md when bundling scripts/.",
+    "BATTEN-SEC-008": "Update .batten/skill-policy.json via `batten lock` or remove shell usage from the skill.",
+    "BATTEN-SEC-009": "Reduce Markdown file size below 1 MB.",
+    "BATTEN-SEC-010": "Remove opaque binaries, malformed media, or disguised double-extension scripts.",
+    "BATTEN-AUDIT-UNINSPECTED": "Replace opaque archives/PDFs/WASM with inspectable text sources if executable.",
+    "BATTEN-LOCK-001": "Fix invalid JSON in .batten/skill-policy.json or regenerate it with `batten lock`.",
+    "BATTEN-SKILL-COLLISION": "Differentiate overlapping SKILL.md trigger descriptions to avoid ambiguous routing.",
+}
 
 
 def _scan_text_file(root: Path, fp: Path, findings: list[dict[str, Any]]) -> None:
@@ -616,7 +631,21 @@ def audit_repo_detailed(root: Path) -> list[dict[str, Any]]:
                     }
                 )
 
-    return findings
+    normalized: list[dict[str, Any]] = []
+    for f in findings:
+        item = dict(f)
+        path_val = str(item.get("path") or item.get("file", ""))
+        rid = str(item.get("code") or item.get("rule_id", "BATTEN"))
+        item["path"] = path_val
+        item["file"] = path_val
+        item["code"] = rid
+        item["rule_id"] = rid
+        item.setdefault("category", "audit")
+        rem = str(item.get("remediation") or RULE_REMEDIATIONS.get(rid, ""))
+        if rem:
+            item["remediation"] = rem
+        normalized.append(item)
+    return normalized
 
 
 def audit_repo(root: Path) -> list[str]:
@@ -629,7 +658,7 @@ def format_audit_sarif(findings: list[dict[str, Any]], version: str = "1.0.0") -
     used_rules: dict[str, dict[str, Any]] = {}
     results = []
     for f in findings:
-        rid = f["rule_id"]
+        rid = f.get("code") or f["rule_id"]
         sev = f.get("severity", "error")
         if rid not in used_rules:
             used_rules[rid] = {
@@ -637,7 +666,7 @@ def format_audit_sarif(findings: list[dict[str, Any]], version: str = "1.0.0") -
                 "shortDescription": {"text": RULE_DESCRIPTIONS.get(rid, rid)},
                 "defaultConfiguration": {"level": RULE_DEFAULT_LEVELS.get(rid, "error")},
             }
-        uri = quote(Path(f["file"]).as_posix(), safe="/")
+        uri = quote(Path(f.get("path") or f["file"]).as_posix(), safe="/")
         results.append(
             {
                 "ruleId": rid,

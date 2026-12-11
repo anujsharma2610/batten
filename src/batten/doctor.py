@@ -11,8 +11,9 @@ from typing import Any
 from .config import load_batten_config
 from .context import check_context
 from .hooks import parse_simple_hooks_yaml
-from .intent import check_invariants
+from .intent import _glob_matches, _iter_repo_files, check_invariants
 from .rules import check_invariant_rules_drift
+from .shed import analyze_shedding
 from .skills import check_skills, check_skills_lock
 from .worktree import list_leases
 
@@ -30,7 +31,24 @@ TARGET_EXPECTED_FILES = {
 AGENT_CLIS = ("claude", "codex", "gemini", "cursor", "gh", "kiro", "opencode", "uv")
 
 
-def run_doctor(root: Path) -> dict[str, Any]:
+def _validate_risk_tier_override_patterns(root: Path, overrides: dict[str, list[str]]) -> tuple[list[str], list[str]]:
+    """Validate risk_tier_overrides glob patterns for syntax errors and zero-match patterns."""
+    if not overrides:
+        return [], []
+    errors: list[str] = []
+    warnings: list[str] = []
+    repo_files = _iter_repo_files(root)
+    for tier, patterns in overrides.items():
+        for pat in patterns:
+            if pat.startswith("/") or ".." in Path(pat).parts or "***" in pat or pat.count("[") != pat.count("]"):
+                errors.append(f"malformed risk_tier_overrides.{tier} pattern '{pat}'")
+                continue
+            if repo_files and not any(_glob_matches(f, pat) for f in repo_files):
+                warnings.append(f"risk_tier_overrides.{tier} pattern '{pat}' matches 0 repository files")
+    return errors, warnings
+
+
+def run_doctor(root: Path, *, include_shed: bool = False) -> dict[str, Any]:
     """Inspect environment, harness wiring, compile drift, invariants, skill lockfile, and leases."""
     checks: list[dict[str, Any]] = []
 
@@ -167,6 +185,16 @@ def run_doctor(root: Path) -> dict[str, Any]:
     elif (root / ".batten" / "config.json").exists():
         add("config", "ok", ".batten/config.json valid")
 
+    if cfg.get("risk_tier_overrides"):
+        rto_errs, rto_warns = _validate_risk_tier_override_patterns(root, cfg["risk_tier_overrides"])
+        if rto_errs:
+            add("risk_tier_overrides", "error", "; ".join(rto_errs))
+        elif rto_warns:
+            add("risk_tier_overrides", "warn", "; ".join(rto_warns))
+        else:
+            total_pats = sum(len(v) for v in cfg["risk_tier_overrides"].values())
+            add("risk_tier_overrides", "ok", f"{total_pats} pattern(s) validated")
+
     rule_targets = cfg.get("rule_targets", [])
     if rule_targets:
         rule_errs = check_invariant_rules_drift(root)
@@ -198,16 +226,31 @@ def run_doctor(root: Path) -> dict[str, Any]:
     leases = list_leases(root)
     add("leases", "ok", f"{len(leases)} active worktree lease(s)")
 
+    shed_report: dict[str, Any] | None = None
+    if include_shed:
+        shed_report = analyze_shedding(root)
+        cand_ids = [c.get("rule_id", "unknown") for c in shed_report.get("candidates", [])]
+        dead = shed_report.get("dead_paths", [])
+        if dead:
+            add("shed", "error", f"{len(dead)} dead path(s) in AGENTS.src.md: {', '.join(dead)}")
+        elif cand_ids:
+            add("shed", "warn", f"{len(cand_ids)} model-upgrade shedding candidate(s): {', '.join(cand_ids)}")
+        else:
+            add("shed", "ok", f"{shed_report.get('total_rules', 0)} rule(s) audited; no shedding candidates or dead paths")
+
     installed_clis = [c for c in AGENT_CLIS if shutil.which(c)]
     errors = [c for c in checks if c["status"] == "error"]
     warnings = [c for c in checks if c["status"] == "warn"]
-    return {
+    result: dict[str, Any] = {
         "ok": len(errors) == 0,
         "error_count": len(errors),
         "warning_count": len(warnings),
         "checks": checks,
         "installed_clis": installed_clis,
     }
+    if shed_report is not None:
+        result["shed"] = shed_report
+    return result
 
 
 def format_doctor_terminal(report: dict[str, Any]) -> str:

@@ -10,7 +10,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .intent import format_context_markdown, resolve_context_invariants
+from .config import load_batten_config
+from .intent import _glob_matches, format_context_markdown, resolve_context_invariants
 
 VALID_PHASES = {"pre_shell", "pre_write", "post_edit", "pre_stop", "git_pre_commit"}
 VALID_TARGETS = {"claude", "codex", "gemini", "cursor", "copilot", "windsurf", "kiro", "git"}
@@ -85,9 +86,10 @@ def _tokenize_segment(seg: str) -> list[str]:
         return seg.split()
 
 
-def _unwrap_cmd_prefix_with_extras(tokens: list[str]) -> tuple[list[str], list[str]]:
-    """Unwrap known command prefixes and also collect embedded command strings (e.g., `env -S '...'`)."""
+def _unwrap_cmd_prefix_full(tokens: list[str]) -> tuple[list[str], list[str], dict[str, str]]:
+    """Unwrap known command prefixes, collecting embedded strings (`env -S`) and env-var assignments."""
     extras: list[str] = []
+    env_vars: dict[str, str] = {}
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -112,14 +114,22 @@ def _unwrap_cmd_prefix_with_extras(tokens: list[str]) -> tuple[list[str], list[s
                 i += 1
             continue
         if "=" in tok and not tok.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            k, _, v = tok.partition("=")
+            env_vars[k] = v
             i += 1
             continue
         break
-    return tokens[i:], extras
+    return tokens[i:], extras, env_vars
+
+
+def _unwrap_cmd_prefix_with_extras(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Unwrap known command prefixes and also collect embedded command strings (e.g., `env -S '...'`)."""
+    unwrapped, extras, _ = _unwrap_cmd_prefix_full(tokens)
+    return unwrapped, extras
 
 
 def _unwrap_cmd_prefix(tokens: list[str]) -> list[str]:
-    unwrapped, _ = _unwrap_cmd_prefix_with_extras(tokens)
+    unwrapped, _, _ = _unwrap_cmd_prefix_full(tokens)
     return unwrapped
 
 
@@ -281,81 +291,480 @@ def _extract_shell_substitutions(cmd: str) -> list[str]:
     return subs
 
 
-def _check_tokens_dangerous(tokens: list[str], depth: int) -> bool:
-    """Inspect a single unwrapped command token list for destructive actions."""
-    if not tokens:
+_BENIGN_GIT_PAGER_EDITOR = {"cat", "true", "less", ":"}
+_GIT_ALWAYS_EXEC_KEYS = {
+    "core.sshcommand",
+    "core.fsmonitor",
+    "core.hookspath",
+    "diff.external",
+    "core.askpass",
+}
+_GIT_PAGER_EDITOR_KEYS = {"core.editor", "core.pager", "sequence.editor"}
+_GIT_ALWAYS_EXEC_ENVS = {
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_ASKPASS",
+    "GIT_SEQUENCE_EDITOR",
+}
+_GIT_PAGER_EDITOR_ENVS = {"GIT_EDITOR", "GIT_PAGER", "EDITOR", "PAGER"}
+_GIT_CONFIG_READONLY_FLAGS = {
+    "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l",
+    "--unset", "--unset-all", "--remove-section", "--rename-section",
+}
+_GIT_CONFIG_VALUE_FLAGS = {"-f", "--file", "--blob", "--type", "--default"}
+_PRESET_EXTRA_HEADS: dict[str, set[str]] = {
+    "shared-checkout": {"git"},
+    "ios-simulator": {"xcrun", "killall", "pkill", "kill"},
+    "local-db": {"dropdb", "psql", "docker", "docker-compose", "redis-cli", "prisma", "npx", "yarn", "pnpm", "npm"},
+}
+_PKG_RUNNER_VALUE_FLAGS = {"--cwd", "-C", "--prefix", "--filter", "-F", "--dir"}
+
+
+def _is_benign_pager_or_editor(val: str) -> bool:
+    v = val.strip()
+    if not v:
+        return True
+    if any(ch in v for ch in " \t\r\n;|&$`()<>'\"\\"):
         return False
+    return os.path.basename(v).lower() in _BENIGN_GIT_PAGER_EDITOR
+
+
+def _is_dangerous_git_config_key(key: str) -> bool:
+    k = key.strip().lower()
+    if k in _GIT_ALWAYS_EXEC_KEYS or k in _GIT_PAGER_EDITOR_KEYS or k == "credential.helper":
+        return True
+    if k.startswith("alias.") or k.endswith(".textconv"):
+        return True
+    if k.startswith("filter.") and (k.endswith(".clean") or k.endswith(".smudge") or k.endswith(".process")):
+        return True
+    if (k.startswith("difftool.") or k.startswith("mergetool.")) and k.endswith(".cmd"):
+        return True
+    return False
+
+
+def _check_git_config_kv(key: str, val: str, source: str) -> str | None:
+    k = key.strip().lower()
+    v = val.strip()
+    if (
+        k in _GIT_ALWAYS_EXEC_KEYS
+        or k.endswith(".textconv")
+        or (k.startswith("filter.") and (k.endswith(".clean") or k.endswith(".smudge") or k.endswith(".process")))
+        or ((k.startswith("difftool.") or k.startswith("mergetool.")) and k.endswith(".cmd"))
+    ):
+        if v:
+            return f"Blocked dangerous git config via {source} ('{key}')"
+        return None
+    if k in _GIT_PAGER_EDITOR_KEYS:
+        if not _is_benign_pager_or_editor(v):
+            return f"Blocked dangerous git {source} '{key}' command '{v}' (allowlisted: cat, true, less, :)"
+        return None
+    if k.startswith("alias.") and v.startswith("!"):
+        return f"Blocked shell-executing git alias via {source} ('{key}')"
+    if k == "credential.helper":
+        if not v or re.fullmatch(r"[A-Za-z0-9_-]+", v):
+            return None
+        return f"Blocked executable git credential.helper via {source} ('{v}')"
+    return None
+
+
+def _check_git_env_vars(env_vars: dict[str, str]) -> str | None:
+    if not env_vars:
+        return None
+    for var in _GIT_ALWAYS_EXEC_ENVS:
+        if env_vars.get(var, "").strip():
+            return f"Blocked command-executing git environment variable '{var}'"
+    for var in _GIT_PAGER_EDITOR_ENVS:
+        if var in env_vars and not _is_benign_pager_or_editor(env_vars[var]):
+            return f"Blocked non-allowlisted '{var}' value for git (allowlisted: cat, true, less, :)"
+    cfg_params = env_vars.get("GIT_CONFIG_PARAMETERS", "").strip()
+    if cfg_params:
+        try:
+            items = shlex.split(cfg_params, posix=True)
+        except ValueError:
+            items = cfg_params.split()
+        for item in items:
+            if "=" in item:
+                k, _, v = item.partition("=")
+                reason = _check_git_config_kv(k, v, "GIT_CONFIG_PARAMETERS")
+                if reason:
+                    return reason
+            elif _is_dangerous_git_config_key(item):
+                return f"Blocked dangerous git config key '{item}' in GIT_CONFIG_PARAMETERS"
+    has_cfg_count = "GIT_CONFIG_COUNT" in env_vars
+    key_indices: list[str] = []
+    for k_name, k_val in env_vars.items():
+        if k_name.startswith("GIT_CONFIG_KEY_"):
+            idx = k_name[len("GIT_CONFIG_KEY_"):]
+            key_indices.append(idx)
+            v_val = env_vars.get(f"GIT_CONFIG_VALUE_{idx}", "")
+            reason = _check_git_config_kv(k_val, v_val, k_name)
+            if reason:
+                return reason
+    if has_cfg_count and not key_indices:
+        cnt_raw = env_vars.get("GIT_CONFIG_COUNT", "").strip()
+        if cnt_raw not in ("", "0"):
+            return "Blocked GIT_CONFIG_COUNT without inspectable GIT_CONFIG_KEY_* values"
+    return None
+
+
+def _expand_flags(args: list[str]) -> set[str]:
+    out: set[str] = set()
+    for tok in args:
+        if tok == "--":
+            break
+        if tok.startswith("--"): 
+            out.add(tok)
+        elif tok.startswith("-") and len(tok) > 1:
+            out.add(tok)
+            for ch in tok[1:]:
+                out.add(f"-{ch}")
+    return out
+
+
+def _split_pos_and_flags(args: list[str]) -> tuple[set[str], list[str]]:
+    flags: set[str] = set()
+    pos: list[str] = []
+    after_dd = False
+    for tok in args:
+        if not after_dd and tok == "--":
+            after_dd = True
+            continue
+        if not after_dd and tok.startswith("-"):
+            if tok.startswith("--"):
+                flags.add(tok)
+            elif len(tok) > 1:
+                flags.add(tok)
+                for ch in tok[1:]:
+                    flags.add(f"-{ch}")
+        else:
+            pos.append(tok)
+    return flags, pos
+
+
+def _parse_git_command(args: list[str], env_vars: dict[str, str]) -> tuple[str | None, str, list[str]]:
+    """Inspect git global options (-c, --config-env) and return (block_reason, subcmd, subargs)."""
+    idx = 0
+    while idx < len(args) and args[idx].startswith("-"):
+        opt = args[idx]
+        if opt == "-c":
+            if idx + 1 < len(args):
+                spec = args[idx + 1]
+                k, _, v = spec.partition("=")
+                reason = _check_git_config_kv(k, v, "-c")
+                if reason:
+                    return reason, "", []
+                idx += 2
+                continue
+        elif opt.startswith("-c") and len(opt) > 2:
+            spec = opt[2:]
+            k, _, v = spec.partition("=")
+            reason = _check_git_config_kv(k, v, "-c")
+            if reason:
+                return reason, "", []
+            idx += 1
+            continue
+        elif opt == "--config-env":
+            if idx + 1 < len(args):
+                spec = args[idx + 1]
+                k, _, env_name = spec.partition("=")
+                if _is_dangerous_git_config_key(k):
+                    if env_name and env_name in env_vars:
+                        reason = _check_git_config_kv(k, env_vars[env_name], "--config-env")
+                        if reason:
+                            return reason, "", []
+                    else:
+                        return f"Blocked dangerous git --config-env key '{k}'", "", []
+                idx += 2
+                continue
+        elif opt.startswith("--config-env="):
+            spec = opt[len("--config-env="):]
+            k, _, env_name = spec.partition("=")
+            if _is_dangerous_git_config_key(k):
+                if env_name and env_name in env_vars:
+                    reason = _check_git_config_kv(k, env_vars[env_name], "--config-env")
+                    if reason:
+                        return reason, "", []
+                else:
+                    return f"Blocked dangerous git --config-env key '{k}'", "", []
+            idx += 1
+            continue
+        idx += 1
+        if opt in _GIT_GLOBAL_VALUE_OPTS and idx < len(args):
+            idx += 1
+    if idx >= len(args):
+        return None, "", []
+    return None, args[idx].lower(), args[idx + 1 :]
+
+
+def _match_package_script(head: str, args: list[str], script_name: str) -> tuple[bool, list[str]]:
+    if head not in {"npm", "yarn", "pnpm"}:
+        return False, []
+    idx = 0
+    while idx < len(args) and args[idx].startswith("-"):
+        opt = args[idx]
+        idx += 1
+        if opt in _PKG_RUNNER_VALUE_FLAGS and idx < len(args):
+            idx += 1
+    if idx >= len(args):
+        return False, []
+    if head == "npm":
+        if args[idx] in {"run", "run-script"} and idx + 1 < len(args) and args[idx + 1] == script_name:
+            return True, args[idx + 2 :]
+        return False, []
+    # yarn / pnpm
+    if args[idx] == "run" and idx + 1 < len(args) and args[idx + 1] == script_name:
+        return True, args[idx + 2 :]
+    if args[idx] == script_name:
+        return True, args[idx + 1 :]
+    return False, []
+
+
+def _check_shell_guard_presets(
+    head: str,
+    args: list[str],
+    raw_seg: str,
+    presets: list[str],
+    env_vars: dict[str, str],
+) -> str | None:
+    if not presets:
+        return None
+    if "shared-checkout" in presets and head == "git":
+        _, subcmd, subargs = _parse_git_command(args, env_vars)
+        flags, pos = _split_pos_and_flags(subargs)
+        if subcmd == "stash":
+            if not (pos and pos[0] in {"list", "show"}):
+                return "[shared-checkout] Blocked 'git stash' in shared checkout (only 'list'/'show' allowed)."
+        elif subcmd == "rebase":
+            if "--abort" not in flags:
+                return "[shared-checkout] Blocked 'git rebase' in shared checkout (only '--abort' allowed)."
+        elif subcmd in {"merge", "cherry-pick"}:
+            if "--abort" not in flags:
+                return f"[shared-checkout] Blocked 'git {subcmd}' in shared checkout (only '--abort' allowed)."
+        elif subcmd == "add":
+            if (flags & {"-A", "--all", "-u", "--update"}) or any(p in {".", "./", ":/", ":"} for p in pos):
+                return "[shared-checkout] Blocked broad 'git add' in shared checkout; stage explicit file paths instead."
+        elif subcmd == "commit":
+            if flags & {"-a", "--all", "--amend"}:
+                return "[shared-checkout] Blocked 'git commit -a/--all/--amend' in shared checkout; commit explicit paths with --only."
+        elif subcmd == "switch":
+            return "[shared-checkout] Blocked 'git switch' in shared checkout."
+        elif subcmd == "checkout":
+            if "--" not in subargs or (flags & {"-b", "-B"}):
+                return "[shared-checkout] Blocked branch-switching 'git checkout' in shared checkout (use '-- <file>' for single-file restore)."
+        elif subcmd == "reset":
+            if "--" not in subargs:
+                return "[shared-checkout] Blocked 'git reset' without '-- <paths>' in shared checkout."
+
+    if "ios-simulator" in presets:
+        if head == "xcrun" and len(args) >= 3 and args[0] == "simctl" and args[1] in {"erase", "delete", "shutdown"}:
+            if any(a in {"all", "booted"} for a in args[2:]):
+                return f"[ios-simulator] Blocked 'xcrun simctl {args[1]} all/booted' (affects shared simulators)."
+        if head == "killall":
+            _, pos = _split_pos_and_flags(args)
+            if any(p.lower() in {"simulator", "node"} for p in pos):
+                return "[ios-simulator] Blocked 'killall Simulator/node' (kills shared simulator or Metro server)."
+        if head == "pkill":
+            if any("metro" in a.lower() for a in args):
+                return "[ios-simulator] Blocked 'pkill' targeting Metro."
+        if head == "kill":
+            if re.search(r"(?:^|[:\s])8081\b", raw_seg):
+                return "[ios-simulator] Blocked killing process on shared Metro port 8081."
+
+    if "local-db" in presets:
+        if head == "dropdb":
+            return "[local-db] Blocked 'dropdb' against shared local database."
+        if head == "psql":
+            for i, a in enumerate(args):
+                sql = ""
+                if a in {"-c", "--command"} and i + 1 < len(args):
+                    sql = args[i + 1]
+                elif a.startswith("-c") and len(a) > 2:
+                    sql = a[2:]
+                elif a.startswith("--command="):
+                    sql = a[len("--command="):]
+                if sql and re.search(r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b", sql, re.IGNORECASE):
+                    return "[local-db] Blocked destructive SQL in 'psql -c' against shared local database."
+        if head == "docker":
+            if len(args) >= 2 and args[0] == "compose" and args[1] == "down":
+                flags = _expand_flags(args[2:])
+                if flags & {"-v", "--volumes"}:
+                    return "[local-db] Blocked 'docker compose down -v/--volumes' (destroys DB volumes)."
+            if len(args) >= 2 and args[0] == "volume" and args[1] in {"rm", "prune"}:
+                return f"[local-db] Blocked 'docker volume {args[1]}' (destroys DB volumes)."
+        if head == "docker-compose":
+            if args and args[0] == "down":
+                flags = _expand_flags(args[1:])
+                if flags & {"-v", "--volumes"}:
+                    return "[local-db] Blocked 'docker-compose down -v/--volumes' (destroys DB volumes)."
+        if head == "redis-cli":
+            if any(a.upper() in {"FLUSHALL", "FLUSHDB"} for a in args):
+                return "[local-db] Blocked 'redis-cli FLUSHALL/FLUSHDB' against shared local Redis."
+        if head == "prisma" and len(args) >= 2 and args[0] == "migrate" and args[1] == "reset":
+            return "[local-db] Blocked 'prisma migrate reset' against shared local database."
+        if head in {"npx", "yarn", "pnpm"}:
+            non_flags = [a for a in args if not a.startswith("-")]
+            if len(non_flags) >= 3 and non_flags[0] == "prisma" and non_flags[1] == "migrate" and non_flags[2] == "reset":
+                return "[local-db] Blocked 'prisma migrate reset' against shared local database."
+    return None
+
+
+def _check_custom_deny_rules(
+    head: str,
+    args: list[str],
+    deny_rules: list[dict[str, Any]],
+    env_vars: dict[str, str],
+) -> str | None:
+    if not deny_rules:
+        return None
+    for rule in deny_rules:
+        matched = False
+        rest: list[str] = []
+        if "script" in rule:
+            matched, rest = _match_package_script(head, args, rule["script"])
+        elif "argv" in rule:
+            prefix: list[str] = rule["argv"]
+            if head == "git" and prefix[0].lower() == "git":
+                _, subcmd, subargs = _parse_git_command(args, env_vars)
+                norm = ["git", subcmd, *subargs] if subcmd else ["git"]
+            else:
+                norm = [head, *args]
+            if len(norm) >= len(prefix) and norm[0].lower() == prefix[0].lower() and norm[1 : len(prefix)] == prefix[1:]:
+                matched = True
+                rest = norm[len(prefix) :]
+        if not matched:
+            continue
+        expanded = _expand_flags(rest) | set(rest)
+        if "any_args" in rule and not any(a in expanded for a in rule["any_args"]):
+            continue
+        if "unless_args" in rule and any(a in expanded for a in rule["unless_args"]):
+            continue
+        msg = f"[{rule['id']}] {rule['reason']}"
+        if rule.get("remediation"):
+            msg += f" Remediation: {rule['remediation']}"
+        return msg
+    return None
+
+
+def _collect_extra_rule_heads(shell_guard_cfg: dict[str, Any] | None) -> set[str]:
+    if not shell_guard_cfg:
+        return set()
+    extra: set[str] = set()
+    for preset in shell_guard_cfg.get("presets", []):
+        extra.update(_PRESET_EXTRA_HEADS.get(preset, set()))
+    for rule in shell_guard_cfg.get("deny", []):
+        if "script" in rule:
+            extra.update({"npm", "yarn", "pnpm"})
+        elif "argv" in rule and rule["argv"]:
+            extra.add(os.path.basename(rule["argv"][0]).lower())
+    return extra
+
+
+def _check_tokens_dangerous(
+    tokens: list[str],
+    depth: int,
+    *,
+    env_vars: dict[str, str] | None = None,
+    raw_seg: str = "",
+    shell_guard_cfg: dict[str, Any] | None = None,
+) -> str | None:
+    """Inspect a single unwrapped command token list for destructive actions and repo shell_guard rules."""
+    if not tokens:
+        return None
     head = os.path.basename(tokens[0]).lower()
     args = tokens[1:]
+    env_map = env_vars or {}
 
     if head in _SHELL_INTERPRETERS:
         i = 0
         while i < len(args):
             a = args[i]
             if a == "<<<" and i + 1 < len(args):
-                if _check_shell_ast(args[i + 1], depth + 1):
-                    return True
+                reason = _check_shell_ast(args[i + 1], depth + 1, shell_guard_cfg=shell_guard_cfg)
+                if reason:
+                    return reason
                 i += 2
                 continue
             if a.startswith("<<<") and len(a) > 3:
-                if _check_shell_ast(a[3:], depth + 1):
-                    return True
+                reason = _check_shell_ast(a[3:], depth + 1, shell_guard_cfg=shell_guard_cfg)
+                if reason:
+                    return reason
                 i += 1
                 continue
             if a == "--":
                 break
             if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
-                if i + 1 < len(args) and _check_shell_ast(args[i + 1], depth + 1):
-                    return True
+                if i + 1 < len(args):
+                    reason = _check_shell_ast(args[i + 1], depth + 1, shell_guard_cfg=shell_guard_cfg)
+                    if reason:
+                        return reason
                 break
             i += 1
-        return False
+        return None
 
     if head == "su":
         i = 0
         while i < len(args):
             a = args[i]
             if a in ("-c", "--command") and i + 1 < len(args):
-                if _check_shell_ast(args[i + 1], depth + 1):
-                    return True
+                reason = _check_shell_ast(args[i + 1], depth + 1, shell_guard_cfg=shell_guard_cfg)
+                if reason:
+                    return reason
                 break
             if a.startswith("--command="):
-                if _check_shell_ast(a[len("--command="):], depth + 1):
-                    return True
+                reason = _check_shell_ast(a[len("--command="):], depth + 1, shell_guard_cfg=shell_guard_cfg)
+                if reason:
+                    return reason
                 break
             i += 1
-        return False
+        return None
 
     if head == "eval":
         eval_str = " ".join(args).strip()
-        if eval_str and _check_shell_ast(eval_str, depth + 1):
-            return True
-        return False
+        if eval_str:
+            reason = _check_shell_ast(eval_str, depth + 1, shell_guard_cfg=shell_guard_cfg)
+            if reason:
+                return reason
+        return None
 
     if head == "git":
-        idx = 0
-        while idx < len(args) and args[idx].startswith("-"):
-            opt = args[idx]
-            idx += 1
-            if opt in _GIT_GLOBAL_VALUE_OPTS and idx < len(args):
-                idx += 1
-        if idx >= len(args):
-            return False
-        subcmd = args[idx].lower()
-        subargs = args[idx + 1 :]
+        env_reason = _check_git_env_vars(env_map)
+        if env_reason:
+            return env_reason
+        cfg_reason, subcmd, subargs = _parse_git_command(args, env_map)
+        if cfg_reason:
+            return cfg_reason
+        if subcmd == "config":
+            if not any(a in _GIT_CONFIG_READONLY_FLAGS for a in subargs):
+                pos_cfg: list[str] = []
+                j = 0
+                while j < len(subargs):
+                    tok = subargs[j]
+                    if tok == "--":
+                        pos_cfg.extend(subargs[j + 1 :])
+                        break
+                    if tok.startswith("-"):
+                        j += 2 if (tok in _GIT_CONFIG_VALUE_FLAGS and j + 1 < len(subargs)) else 1
+                        continue
+                    pos_cfg.append(tok)
+                    j += 1
+                if len(pos_cfg) >= 2:
+                    w_reason = _check_git_config_kv(pos_cfg[0], pos_cfg[1], "git config")
+                    if w_reason:
+                        return w_reason
         if subcmd == "reset":
             if any(a == "--hard" for a in subargs):
-                return True
+                return "Blocked destructive 'git reset --hard'"
         elif subcmd == "push":
             for a in subargs:
                 if a in ("--force", "--delete", "--mirror"):
-                    return True
+                    return f"Blocked destructive 'git push {a}'"
                 if a.startswith("-") and not a.startswith("--") and ("f" in a[1:] or "d" in a[1:]):
-                    return True
+                    return f"Blocked destructive 'git push {a}'"
                 if a.startswith("+") and len(a) > 1:
-                    return True
+                    return f"Blocked force refspec 'git push {a}'"
                 if a.startswith(":") and len(a) > 1:
-                    return True
+                    return f"Blocked remote delete refspec 'git push {a}'"
         elif subcmd == "clean":
             has_f = False
             has_d = False
@@ -374,7 +783,7 @@ def _check_tokens_dangerous(tokens: list[str], depth: int) -> bool:
                     if "x" in flags or "X" in flags:
                         has_x = True
             if has_f and has_d and has_x:
-                return True
+                return "Blocked destructive 'git clean -fdx'"
         elif subcmd == "branch":
             has_d = False
             has_f = False
@@ -388,22 +797,21 @@ def _check_tokens_dangerous(tokens: list[str], depth: int) -> bool:
                 elif a.startswith("-") and not a.startswith("--"):
                     flags = a[1:]
                     if "D" in flags:
-                        return True
+                        return "Blocked destructive 'git branch -D'"
                     if "d" in flags:
                         has_d = True
                     if "f" in flags:
                         has_f = True
             if has_d and has_f:
-                return True
+                return "Blocked destructive 'git branch -d -f'"
         elif subcmd == "checkout":
             positional = [a for a in subargs if a != "--" and not a.startswith("-")]
             if any(p in (".", "./") for p in positional):
-                return True
+                return "Blocked destructive 'git checkout .'"
         elif subcmd == "restore":
             positional = [a for a in subargs if a != "--" and not a.startswith("-")]
             if any(p in (".", "./") for p in positional):
-                return True
-        return False
+                return "Blocked destructive 'git restore .'"
 
     if head == "rm":
         has_r = False
@@ -428,8 +836,7 @@ def _check_tokens_dangerous(tokens: list[str], depth: int) -> bool:
             else:
                 targets.append(tok)
         if has_r and has_f and any(_is_dangerous_rm_target(t) for t in targets):
-            return True
-        return False
+            return "Blocked destructive 'rm -rf' on protected path"
 
     if head == "find":
         if "-delete" in args:
@@ -439,41 +846,71 @@ def _check_tokens_dangerous(tokens: list[str], depth: int) -> bool:
                     break
                 roots.append(tok)
             if not roots or any(_is_dangerous_rm_target(r) for r in roots):
-                return True
-        return False
+                return "Blocked destructive 'find ... -delete' on protected path"
+
+    # Repo-configured presets & custom deny rules (evaluated inside the same recursion as built-ins)
+    if shell_guard_cfg:
+        preset_reason = _check_shell_guard_presets(
+            head, args, raw_seg, shell_guard_cfg.get("presets", []), env_map
+        )
+        if preset_reason:
+            return preset_reason
+        custom_reason = _check_custom_deny_rules(
+            head, args, shell_guard_cfg.get("deny", []), env_map
+        )
+        if custom_reason:
+            return custom_reason
 
     # Unknown wrapper fallback (e.g., stdbuf, caffeinate, ionice, flock, chroot, watch, script):
-    # inspect from the first later token that is a recognized dangerous command head, without triggering on text tools.
-    if head not in _TEXT_DATA_CMDS:
+    # inspect from the first later token that is a recognized dangerous or rule-registered command head.
+    watch_heads = _DANGEROUS_HEADS | _collect_extra_rule_heads(shell_guard_cfg)
+    if head not in _TEXT_DATA_CMDS and head not in watch_heads:
         if head in ("watch", "script"):
             for i, a in enumerate(args):
                 if a == "-c" and i + 1 < len(args):
-                    if _check_shell_ast(args[i + 1], depth + 1):
-                        return True
-                elif not a.startswith("-") and (" " in a or os.path.basename(a).lower() in _DANGEROUS_HEADS):
-                    if _check_shell_ast(a, depth + 1):
-                        return True
+                    reason = _check_shell_ast(args[i + 1], depth + 1, shell_guard_cfg=shell_guard_cfg)
+                    if reason:
+                        return reason
+                elif not a.startswith("-") and (" " in a or os.path.basename(a).lower() in watch_heads):
+                    reason = _check_shell_ast(a, depth + 1, shell_guard_cfg=shell_guard_cfg)
+                    if reason:
+                        return reason
         for idx, tok in enumerate(args):
-            if os.path.basename(tok).lower() in _DANGEROUS_HEADS:
-                sub_tokens, sub_extras = _unwrap_cmd_prefix_with_extras(args[idx:])
+            if os.path.basename(tok).lower() in watch_heads:
+                sub_tokens, sub_extras, sub_env = _unwrap_cmd_prefix_full(args[idx:])
+                merged_env = {**env_map, **sub_env}
                 for ex in sub_extras:
-                    if _check_shell_ast(ex, depth + 1):
-                        return True
-                if _check_tokens_dangerous(sub_tokens, depth):
-                    return True
+                    reason = _check_shell_ast(ex, depth + 1, shell_guard_cfg=shell_guard_cfg)
+                    if reason:
+                        return reason
+                reason = _check_tokens_dangerous(
+                    sub_tokens,
+                    depth,
+                    env_vars=merged_env,
+                    raw_seg=raw_seg,
+                    shell_guard_cfg=shell_guard_cfg,
+                )
+                if reason:
+                    return reason
                 break
-    return False
+    return None
 
 
-def _check_shell_ast(cmd: str, depth: int = 0) -> bool:
+def _check_shell_ast(
+    cmd: str,
+    depth: int = 0,
+    *,
+    shell_guard_cfg: dict[str, Any] | None = None,
+) -> str | None:
     """Recursively detect destructive shell commands across subshells, substitutions, pipelines, bash -c, and eval."""
     if not cmd.strip():
-        return False
+        return None
     if depth > _MAX_SHELL_PARSE_DEPTH:
-        return True
+        return "Blocked deeply nested shell command (max parse depth exceeded)"
     for sub in _extract_shell_substitutions(cmd):
-        if _check_shell_ast(sub, depth + 1):
-            return True
+        reason = _check_shell_ast(sub, depth + 1, shell_guard_cfg=shell_guard_cfg)
+        if reason:
+            return reason
 
     seg_ops = _split_shell_commands_with_ops(cmd)
     parsed_stages: list[tuple[list[str], str]] = []
@@ -485,8 +922,10 @@ def _check_shell_ast(cmd: str, depth: int = 0) -> bool:
         # Unwrap subshell `( ... )` or brace group `{ ...; }` recursively
         if (seg.startswith("(") and seg.endswith(")")) or (seg.startswith("{") and seg.endswith("}")):
             inner = seg[1:-1].strip().rstrip(";").strip()
-            if inner and _check_shell_ast(inner, depth + 1):
-                return True
+            if inner:
+                reason = _check_shell_ast(inner, depth + 1, shell_guard_cfg=shell_guard_cfg)
+                if reason:
+                    return reason
             parsed_stages.append(([], op))
             continue
         if seg.startswith(("{", "(")):
@@ -497,19 +936,27 @@ def _check_shell_ast(cmd: str, depth: int = 0) -> bool:
             continue
 
         raw_tokens = _tokenize_segment(seg)
-        tokens, extras = _unwrap_cmd_prefix_with_extras(raw_tokens)
+        tokens, extras, env_vars = _unwrap_cmd_prefix_full(raw_tokens)
         for ex in extras:
-            if _check_shell_ast(ex, depth + 1):
-                return True
+            reason = _check_shell_ast(ex, depth + 1, shell_guard_cfg=shell_guard_cfg)
+            if reason:
+                return reason
         if not tokens:
             parsed_stages.append(([], op))
             continue
 
         head = os.path.basename(tokens[0]).lower()
         if head not in _TEXT_DATA_CMDS and DANGEROUS_SHELL_RE.search(seg):
-            return True
-        if _check_tokens_dangerous(tokens, depth):
-            return True
+            return f"Blocked dangerous shell command: {seg}"
+        reason = _check_tokens_dangerous(
+            tokens,
+            depth,
+            env_vars=env_vars,
+            raw_seg=seg,
+            shell_guard_cfg=shell_guard_cfg,
+        )
+        if reason:
+            return reason
         parsed_stages.append((tokens, op))
 
     # Inspect adjacent pipeline stages (`left | right`) for remote curl/wget or echo/printf piped to a shell
@@ -522,18 +969,25 @@ def _check_shell_ast(cmd: str, depth: int = 0) -> bool:
         right_head = os.path.basename(right_tokens[0]).lower()
         if right_head in _SHELL_INTERPRETERS:
             if left_head in ("curl", "wget"):
-                return True
+                return f"Blocked remote pipe-to-shell ({left_head} | {right_head})"
             if left_head in ("echo", "printf"):
                 payload_args = [a for a in left_tokens[1:] if not a.startswith("-")]
                 payload_str = " ".join(payload_args).strip()
-                if payload_str and _check_shell_ast(payload_str, depth + 1):
-                    return True
-    return False
+                if payload_str:
+                    reason = _check_shell_ast(payload_str, depth + 1, shell_guard_cfg=shell_guard_cfg)
+                    if reason:
+                        return reason
+    return None
 
 
-def _is_dangerous_shell_command(cmd: str) -> bool:
+def _check_shell_command(cmd: str, shell_guard_cfg: dict[str, Any] | None = None) -> str | None:
+    """Return a denial reason if cmd violates built-in or repo-configured shell-guard rules, else None."""
+    return _check_shell_ast(cmd, depth=0, shell_guard_cfg=shell_guard_cfg)
+
+
+def _is_dangerous_shell_command(cmd: str, shell_guard_cfg: dict[str, Any] | None = None) -> bool:
     """Detect destructive shell commands using quote-aware, recursive shell parsing."""
-    return _check_shell_ast(cmd, depth=0)
+    return _check_shell_command(cmd, shell_guard_cfg=shell_guard_cfg) is not None
 SENSITIVE_FILE_BASENAMES = {
     ".env",
     "id_rsa",
@@ -588,8 +1042,8 @@ LEFTHOOK_HEADER = "# Generated by batten compile — do not edit directly"
 NATIVE_HOOK_EVENTS = {
     "claude": {
         "pre_shell": ("PreToolUse", "Bash"),
-        "pre_write": ("PreToolUse", "Edit|Write"),
-        "post_edit": ("PostToolUse", "Edit|Write"),
+        "pre_write": ("PreToolUse", "Edit|Write|MultiEdit|NotebookEdit"),
+        "post_edit": ("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit"),
         "pre_stop": ("Stop", None),
     },
     "gemini": {
@@ -654,8 +1108,13 @@ def parse_simple_hooks_yaml(text: str) -> list[dict[str, Any]]:
             raise ValueError(f"hooks.yaml[{idx}]: unknown target(s) {sorted(unknown_t)} (allowed: {sorted(VALID_TARGETS)})")
         if phase == "pre_stop" and "windsurf" in targets:
             raise ValueError(f"hooks.yaml[{idx}]: target 'windsurf' does not support phase 'pre_stop'")
-        if not h.get("command"):
+        cmd_str = str(h.get("command", "")).strip()
+        if not cmd_str:
             raise ValueError(f"hooks.yaml[{idx}]: missing 'command'")
+        if cmd_str.startswith("builtin:role-guard") and "cursor" in targets:
+            raise ValueError(
+                f"hooks.yaml[{idx}]: builtin:role-guard is not supported on target 'cursor' (no blocking pre_write hook)"
+            )
     return hooks
 
 
@@ -1062,20 +1521,39 @@ def _strip_dot_slash(raw: str) -> str:
     return raw
 
 
+def _normalize_hook_path(raw_val: str, cwd: Path) -> str:
+    raw = raw_val.strip().replace("\\", "/")
+    try:
+        p = Path(raw_val.strip())
+        if p.is_absolute():
+            return p.resolve().relative_to(cwd.resolve()).as_posix()
+    except ValueError:
+        pass
+    return _strip_dot_slash(raw)
+
+
 def _extract_target_path(tool_input: dict[str, Any], payload: dict[str, Any], cwd: Path) -> str | None:
     for container in (tool_input, payload):
         for key in ("file_path", "path", "target_file", "filename", "file"):
             val = container.get(key)
             if isinstance(val, str) and val.strip():
-                raw = val.strip().replace("\\", "/")
-                try:
-                    p = Path(val.strip())
-                    if p.is_absolute():
-                        return p.resolve().relative_to(cwd.resolve()).as_posix()
-                except ValueError:
-                    pass
-                return _strip_dot_slash(raw)
+                return _normalize_hook_path(val, cwd)
     return None
+
+
+_APPLY_PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$")
+
+
+def _extract_patch_paths(content: str, cwd: Path) -> list[str]:
+    """Extract all target paths from Codex apply_patch headers (Add/Update/Delete File and Move to)."""
+    paths: list[str] = []
+    for line in content.splitlines():
+        m = _APPLY_PATCH_HEADER_RE.match(line.strip())
+        if m:
+            norm = _normalize_hook_path(m.group(1), cwd)
+            if norm and norm not in paths:
+                paths.append(norm)
+    return paths
 
 
 def _extract_write_content(tool_input: dict[str, Any], payload: dict[str, Any]) -> str:
@@ -1198,19 +1676,36 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
         )
         if not isinstance(shell_cmd, str) or not shell_cmd.strip():
             return _deny(adapter, "Missing shell command in pre_shell payload (fail-closed).", phase=phase)
-        if _is_dangerous_shell_command(shell_cmd):
-            return _deny(adapter, f"Blocked dangerous shell command: {shell_cmd}", phase=phase)
+        cfg, cfg_errs = load_batten_config(cwd)
+        if cfg_errs:
+            return _deny(adapter, f"Invalid .batten/config.json (fail-closed): {'; '.join(cfg_errs)}", phase=phase)
+        block_reason = _check_shell_command(shell_cmd, shell_guard_cfg=cfg.get("shell_guard"))
+        if block_reason:
+            if block_reason.startswith("["):
+                return _deny(adapter, block_reason, phase=phase)
+            return _deny(adapter, f"Blocked dangerous shell command ({block_reason}): {shell_cmd}", phase=phase)
 
     # Built-in pre_write / post_edit guards
     builtin = command[0] if command else ""
     if builtin == "builtin:secret-guard":
         target_path = _extract_target_path(tool_input, payload, cwd)
         content = _extract_write_content(tool_input, payload)
-        if phase == "pre_write" and not target_path and not content:
+        patch_paths = _extract_patch_paths(content, cwd)
+        if phase == "pre_write" and not target_path and not patch_paths and not content:
             return _deny(adapter, "Missing file path or content in pre_write payload (fail-closed).", phase=phase)
-        reason = _check_secret_guard(target_path, content)
-        if reason:
-            return _deny(adapter, reason, phase=phase)
+        candidates = [target_path] if target_path else []
+        for pp in patch_paths:
+            if pp not in candidates:
+                candidates.append(pp)
+        if candidates:
+            for cand in candidates:
+                reason = _check_secret_guard(cand, content)
+                if reason:
+                    return _deny(adapter, reason, phase=phase)
+        else:
+            reason = _check_secret_guard(None, content)
+            if reason:
+                return _deny(adapter, reason, phase=phase)
         return _allow(adapter, phase=phase)
 
     if builtin == "builtin:frozen-files":
@@ -1218,11 +1713,68 @@ def dispatch_hook(adapter: str, phase: str, command: list[str], stdin_text: str,
         if not patterns:
             return _deny(adapter, "builtin:frozen-files requires at least one path or glob pattern.", phase=phase)
         target_path = _extract_target_path(tool_input, payload, cwd)
-        if not target_path:
+        patch_paths = _extract_patch_paths(_extract_write_content(tool_input, payload), cwd)
+        candidates = [target_path] if target_path else []
+        for pp in patch_paths:
+            if pp not in candidates:
+                candidates.append(pp)
+        if not candidates:
             return _deny(adapter, "Missing file path in pre_write payload for frozen-files check (fail-closed).", phase=phase)
-        reason = _check_frozen_files(target_path, patterns, cwd=cwd)
-        if reason:
-            return _deny(adapter, reason, phase=phase)
+        for cand in candidates:
+            reason = _check_frozen_files(cand, patterns, cwd=cwd)
+            if reason:
+                return _deny(adapter, reason, phase=phase)
+        return _allow(adapter, phase=phase)
+
+    if builtin == "builtin:role-guard":
+        role_name = ""
+        extra_args = command[1:]
+        i = 0
+        while i < len(extra_args):
+            if extra_args[i] == "--role" and i + 1 < len(extra_args):
+                role_name = extra_args[i + 1].strip()
+                i += 2
+                continue
+            if extra_args[i].startswith("--role="):
+                role_name = extra_args[i][len("--role="):].strip()
+                i += 1
+                continue
+            i += 1
+        if not role_name:
+            role_name = os.environ.get("BATTEN_ROLE", "").strip()
+        cfg, cfg_errs = load_batten_config(cwd)
+        if cfg_errs:
+            return _deny(adapter, f"Invalid .batten/config.json (fail-closed): {'; '.join(cfg_errs)}", phase=phase)
+        if not role_name:
+            return _allow(adapter, phase=phase)
+        roles = cfg.get("roles", {})
+        if role_name not in roles:
+            return _deny(adapter, f"Unknown role '{role_name}' in .batten/config.json (fail-closed).", phase=phase)
+        role_rule = roles[role_name]
+        target_path = _extract_target_path(tool_input, payload, cwd)
+        patch_paths = _extract_patch_paths(_extract_write_content(tool_input, payload), cwd)
+        candidates = [target_path] if target_path else []
+        for pp in patch_paths:
+            if pp not in candidates:
+                candidates.append(pp)
+        if phase == "pre_write" and not candidates:
+            return _deny(adapter, "Missing file path in pre_write payload for role-guard (fail-closed).", phase=phase)
+        allow_globs = role_rule.get("allow_write", [])
+        deny_globs = role_rule.get("deny_write", [])
+        for cand in candidates:
+            for dpat in deny_globs:
+                if _glob_matches(cand, dpat):
+                    return _deny(
+                        adapter,
+                        f"[role-guard:{role_name}] Blocked write to '{cand}' (matched deny_write '{dpat}').",
+                        phase=phase,
+                    )
+            if allow_globs and not any(_glob_matches(cand, apat) for apat in allow_globs):
+                return _deny(
+                    adapter,
+                    f"[role-guard:{role_name}] Blocked write to '{cand}' (outside allow_write scope).",
+                    phase=phase,
+                )
         return _allow(adapter, phase=phase)
 
     if builtin == "builtin:context-inject":

@@ -368,7 +368,15 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 2
     out_fmt = raw_fmt or "text"
     root = Path(args.root).resolve()
-    result = run_check_suite(root, diff_ref=args.diff, verify_invariants=args.verify_invariants)
+    ack_vm = bool(getattr(args, "ack_verifier_modified", False)) or (
+        os.environ.get("BATTEN_ACK_VERIFIER_MODIFIED", "").strip().lower() in {"1", "true", "yes"}
+    )
+    result = run_check_suite(
+        root,
+        diff_ref=args.diff,
+        verify_invariants=args.verify_invariants,
+        ack_verifier_modified=ack_vm,
+    )
     errors: list[str] = result["errors"]
     warnings: list[str] = result.get("warnings", [])
     notes: list[str] = result["notes"]
@@ -449,12 +457,12 @@ def cmd_audit(args: argparse.Namespace) -> int:
         return 1 if errors else 0
     if out_fmt == "github":
         for w in warnings:
-            wf = _escape_github_property(str(w.get("file", "")))
-            wmsg = _escape_github_data(f"{w.get('rule_id', 'BATTEN')}: {w['message']}")
+            wf = _escape_github_property(str(w.get("path") or w.get("file", "")))
+            wmsg = _escape_github_data(f"{w.get('code') or w.get('rule_id', 'BATTEN')}: {w['message']}")
             print(f"::warning file={wf},line={w.get('line', 1)}::{wmsg}")
         for f in errors:
-            ef = _escape_github_property(str(f.get("file", "")))
-            emsg = _escape_github_data(f"{f.get('rule_id', 'BATTEN')}: {f['message']}")
+            ef = _escape_github_property(str(f.get("path") or f.get("file", "")))
+            emsg = _escape_github_data(f"{f.get('code') or f.get('rule_id', 'BATTEN')}: {f['message']}")
             print(f"::error file={ef},line={f.get('line', 1)}::{emsg}")
         return 1 if errors else 0
     for w in warnings:
@@ -491,7 +499,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    report = run_doctor(root)
+    report = run_doctor(root, include_shed=bool(getattr(args, "shed", False)))
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -642,6 +650,11 @@ def cmd_shed(args: argparse.Namespace) -> int:
 
 
 def cmd_lease(args: argparse.Namespace) -> int:
+    print(
+        "⚠ DEPRECATED: 'batten lease' is deprecated in v1.5.0 and will be removed in v2.0.0; "
+        "coordinate shared resources via repo-local scripts or worktree wrappers.",
+        file=sys.stderr,
+    )
     root = Path(args.root).resolve()
     if args.lease_cmd == "acquire":
         ok, msg = acquire_lease(root, args.resource, args.owner, ttl_seconds=args.ttl)
@@ -672,6 +685,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_eval_gate(args: argparse.Namespace) -> int:
+    print(
+        "⚠ DEPRECATED: 'batten eval-gate' is deprecated in v1.5.0 and will be removed in v2.0.0; "
+        "use 'batten evidence verify' or 'batten check --verify-invariants' instead.",
+        file=sys.stderr,
+    )
     prev = Path(args.prev) if args.prev else None
     action, errs = evaluate_verdict_gate(Path(args.report), max_iterations=args.max_iter, prev_report_path=prev)
     for e in errs:
@@ -681,6 +699,11 @@ def cmd_eval_gate(args: argparse.Namespace) -> int:
 
 
 def cmd_handoff(args: argparse.Namespace) -> int:
+    print(
+        "⚠ DEPRECATED: 'batten handoff' is deprecated in v1.5.0 and will be removed in v2.0.0; "
+        "use tracked repo queues or 'batten evidence' instead.",
+        file=sys.stderr,
+    )
     root = Path(args.root).resolve()
     target = Path(args.path) if getattr(args, "path", None) else root / ".agent" / "handoff.json"
     if args.handoff_cmd == "init":
@@ -728,6 +751,7 @@ def main() -> int:
 
     p_doc = sub.add_parser("doctor", help="Inspect environment, harness hook wiring, compile drift, invariants, and leases")
     p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_doc.add_argument("--shed", action="store_true", help="Include AGENTS.src.md harness-shedding candidates and dead-path audit")
     p_doc.set_defaults(func=cmd_doctor)
 
     p_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio MCP JSON-RPC 2.0 server (context, check, audit, doctor, lease)")
@@ -764,6 +788,7 @@ def main() -> int:
     p_chk = sub.add_parser("check", help="Run all deterministic Batten checks (invariants, closed skill inventory, AGENTS.md, LLP, DESIGN.md)")
     p_chk.add_argument("--diff", default=None, help="Git base ref for merge-base..HEAD diff scope (tests-not-weakened and invariant verifiers)")
     p_chk.add_argument("--verify-invariants", action="store_true", help="Execute bound verify: tests/commands for active invariants")
+    p_chk.add_argument("--ack-verifier-modified", action="store_true", help="Human-only acknowledgement downgrading verifier-modified errors to warnings")
     p_chk.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_chk.add_argument("--output-format", choices=["text", "github"], default=None, help="Output format (text or GitHub Actions annotations)")
     p_chk.set_defaults(func=cmd_check)
