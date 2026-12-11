@@ -2211,6 +2211,7 @@ class TestBattenV6(unittest.TestCase):
             'git push origin "+main"',
             "git push origin :main",
             "git push --delete origin main",
+            "git push -d origin main",
             "git reset --hard HEAD~1",
             "git -C repo reset --hard HEAD~1",
             "git clean -fdx",
@@ -2228,14 +2229,34 @@ class TestBattenV6(unittest.TestCase):
             "rm -rf $HOME",
             'rm -rf "$HOME"',
             "rm -rf ${HOME}/",
+            'rm -rf "${HOME:?}"',
             "rm -r -f .",
+            "rm -rf ./*",
+            "rm -rf .*",
             "rm -rf *",
+            "rm -rf */",
             "rm -rf ../..",
             "rm -rf .git",
+            "time rm -rf /",
+            "nice rm -rf /",
+            "doas rm -rf /",
+            "sudo -u root rm -rf /",
+            "(rm -rf /)",
+            "{ rm -rf /; }",
+            "$(rm -rf /)",
+            "`rm -rf /`",
+            "bash -c 'rm -rf /'",
+            "eval 'rm -rf /'",
+            "xargs rm -rf /",
+            "sleep 1 & rm -rf /",
+            "ls & git push --force",
+            'sh -c "git push --force"',
+            "bash -c 'git reset --hard'",
+            "time git reset --hard",
         ):
             self.assertTrue(hooks._is_dangerous_shell_command(bad_cmd), f"should block: {bad_cmd}")
 
-        # 4. Risk-tier token matching (B1: preserve dot-dir/plural/acronym/alias tiers without substring false positives)
+        # 4. Risk-tier token matching (B1: preserve dot-dir/plural/acronym/digit/alias tiers without substring false positives)
         self.assertEqual(evidence.classify_risk_tier(["AuthorCard.tsx"]), "medium")
         self.assertEqual(evidence.classify_risk_tier(["docs/william.md"]), "low")
         for high_path in (
@@ -2245,6 +2266,12 @@ class TestBattenV6(unittest.TestCase):
             ".github/workflows/ci.yml",
             "src/payments/stripe.ts",
             "src/authentication/x.ts",
+            "src/authenticator.ts",
+            "src/authorizer.ts",
+            "src/unauthorized.ts",
+            "src/preauth.ts",
+            "auth0/client.ts",
+            "oauth2/token.ts",
             "src/OAuthClient.ts",
             "src/JWTAuth.ts",
             "src/cryptography.ts",
@@ -2256,6 +2283,8 @@ class TestBattenV6(unittest.TestCase):
             "src/iam/policy.ts",
             "src/IamPolicy.ts",
             "src/IAMPolicy.ts",
+            "src/KeyStore.java",
+            "src/secretsmanager.ts",
         ):
             self.assertEqual(evidence.classify_risk_tier([crit_path]), "critical", f"expected critical: {crit_path}")
 
@@ -2284,7 +2313,7 @@ class TestBattenV6(unittest.TestCase):
         ):
             self.assertTrue(verify._is_test_file(real_test), f"should be test file: {real_test}")
 
-        # 6. M4 & M5: Subfolder Batten root runs verifiers via --relative; working-tree error sets verifiers_skipped_reason
+        # 6. M4 & M5: Subfolder Batten root runs verifiers via --relative (working tree AND --diff); working-tree error sets verifiers_skipped_reason
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             subprocess.run(["git", "init", "-q"], cwd=td, check=True)
@@ -2303,6 +2332,7 @@ class TestBattenV6(unittest.TestCase):
             )
             subprocess.run(["git", "add", "."], cwd=td, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=td, check=True)
+            init_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
 
             # Working-tree edit inside svc/src/a.py MUST trigger verifier when root=svc
             (svc / "src" / "a.py").write_text("x = 2\n", encoding="utf-8")
@@ -2310,6 +2340,14 @@ class TestBattenV6(unittest.TestCase):
             self.assertTrue(sub_res["ok"], sub_res)
             self.assertEqual(sub_res["verifiers_run"], 1)
             self.assertIsNone(sub_res["verifiers_skipped_reason"])
+
+            # Committed change inside svc/src/a.py MUST also trigger verifier under --diff
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "svc edit"], cwd=td, check=True)
+            sub_diff_res = verify.run_check_suite(svc, diff_ref=init_sha, verify_invariants=True)
+            self.assertTrue(sub_diff_res["ok"], sub_diff_res)
+            self.assertEqual(sub_diff_res["verifiers_run"], 1)
+            self.assertIsNone(sub_diff_res["verifiers_skipped_reason"])
 
             # Working-tree git diff failure (no --diff) MUST populate verifiers_skipped_reason
             idx_path = repo / ".git" / "index"
