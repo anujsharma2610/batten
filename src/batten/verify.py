@@ -140,9 +140,20 @@ def run_check_suite(
 
     verifier_modifications = detect_verifier_modifications(invariants, preloaded_changeset)
     fail_on_vm = bool(base_cfg.get("fail_on_verifier_modified") is True) or bool(cfg.get("fail_on_verifier_modified"))
+    workflow_modified = any(
+        m["path"].startswith(".github/workflows/")
+        or m["path"].startswith(".github/actions/")
+        or m["path"] in {"action.yml", "action.yaml"}
+        for m in verifier_modifications
+    )
+    effective_ack = bool(ack_verifier_modified) and not workflow_modified
+    if fail_on_vm and ack_verifier_modified and workflow_modified:
+        errors.append(
+            "verifier-modified: --ack-verifier-modified is ignored when CI workflow or action files are modified in the diff"
+        )
     for mod in verifier_modifications:
         inv_part = f" for invariant '{mod['invariant_id']}'" if mod["invariant_id"] else ""
-        if fail_on_vm and ack_verifier_modified:
+        if fail_on_vm and effective_ack:
             warnings.append(
                 f"{mod['path']}: verifier-modified ({mod['kind']}){inv_part} — acknowledged via human-only --ack-verifier-modified"
             )
@@ -293,9 +304,9 @@ def check_tests_not_weakened(
     py_error_patterns = [
         (re.compile(r"^\s*@pytest\.mark\.(skip|xfail)\b"), "pytest skip/xfail added"),
         (re.compile(r"\bpytestmark\s*=.*pytest\.mark\.(?:skip|xfail)\b"), "pytestmark skip/xfail added"),
-        (re.compile(r"\bpytest\.skip\s*\("), "pytest.skip() call added"),
+        (re.compile(r"\bpytest\.skip\s*\("), "pytest skip call added"),
         (re.compile(r"^\s*@unittest\.skip(?:Unless)?\b"), "unittest skip decorator added"),
-        (re.compile(r"\bself\.skipTest\s*\("), "unittest self.skipTest() added"),
+        (re.compile(r"\bself\.skipTest\s*\("), "unittest skipTest call added"),
         (re.compile(r"\braise\s+(?:unittest\.)?SkipTest\b"), "unittest SkipTest raised"),
     ]
     py_warn_patterns = [

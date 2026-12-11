@@ -346,7 +346,7 @@ _GIT_INTERNAL_READONLY_CMDS = {
     "echo", "printf", "git",
 }
 _GIT_INTERNAL_SUBSTR_RE = re.compile(
-    r"\.git/(?:config|hooks|info)(?:$|/|[^A-Za-z0-9_-])",
+    r"(?:\.git/(?:config|hooks|info)|(?:/|~|\$HOME|\$\{HOME\}|['\"])\.gitconfig|(?:/|~|\$HOME|\$\{HOME\}|['\"])\.config/git)(?:$|/|[^A-Za-z0-9_.-])",
     re.IGNORECASE,
 )
 
@@ -361,6 +361,8 @@ def _is_git_internal_write_target(raw_path: str) -> bool:
     if not p or p == ".":
         return False
     low = p.lower()
+    if low == ".git" or low.endswith("/.git"):
+        return True
     if low in {".git/config", ".git/hooks", ".git/info"}:
         return True
     if low.startswith((".git/hooks/", ".git/info/")):
@@ -368,6 +370,16 @@ def _is_git_internal_write_target(raw_path: str) -> bool:
     if low.endswith(("/.git/config", "/.git/hooks", "/.git/info")):
         return True
     if "/.git/hooks/" in low or "/.git/info/" in low:
+        return True
+    if low in {".gitconfig", "~/.gitconfig", "$home/.gitconfig", "${home}/.gitconfig"} or low.endswith("/.gitconfig"):
+        return True
+    if low in {"~/.config/git", "$home/.config/git", "${home}/.config/git"}:
+        return True
+    if (
+        low.startswith(("~/.config/git/", "$home/.config/git/", "${home}/.config/git/", ".config/git/"))
+        or "/.config/git/" in low
+        or low.endswith("/.config/git")
+    ):
         return True
     return False
 
@@ -994,24 +1006,51 @@ def _check_tokens_dangerous(
                 return reason
         return None
 
-    if head not in _GIT_ENV_READONLY_CMDS:
-        for tok in tokens:
-            m_env = _GIT_EXEC_ENV_NAME_RE.search(tok)
-            if m_env:
-                return f"Blocked command-executing git environment variable '{m_env.group(0)}'"
+    for tok in tokens:
+        m_assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=", tok)
+        if m_assign and _GIT_EXEC_ENV_NAME_RE.fullmatch(m_assign.group(1)):
+            return f"Blocked command-executing git environment variable '{m_assign.group(1)}'"
 
     if head in {"export", "declare", "typeset", "local", "readonly"}:
         exported: dict[str, str] = {}
         for a in args:
             if a.startswith("-") or a.startswith("+"):
                 continue
+            lhs = a.split("=", 1)[0].rstrip("+")
+            if _GIT_EXEC_ENV_NAME_RE.fullmatch(lhs):
+                return f"Blocked command-executing git environment variable '{lhs}'"
             if "=" in a:
                 ek, _, ev = a.partition("=")
-                exported[ek] = ev
+                exported[ek.rstrip("+")] = ev
         exp_reason = _check_git_env_vars(exported)
         if exp_reason:
             return exp_reason
         return None
+
+    if head == "read":
+        for a in args:
+            if a.startswith("-"):
+                continue
+            if _GIT_EXEC_ENV_NAME_RE.fullmatch(a):
+                return f"Blocked command-executing git environment variable '{a}'"
+
+    if head == "printf":
+        pi = 0
+        while pi < len(args):
+            pa = args[pi]
+            if pa == "--":
+                break
+            if pa == "-v" and pi + 1 < len(args):
+                var_name = args[pi + 1]
+                if _GIT_EXEC_ENV_NAME_RE.fullmatch(var_name):
+                    return f"Blocked command-executing git environment variable '{var_name}'"
+                pi += 2
+                continue
+            if pa.startswith("-v") and len(pa) > 2:
+                var_name = pa[2:]
+                if _GIT_EXEC_ENV_NAME_RE.fullmatch(var_name):
+                    return f"Blocked command-executing git environment variable '{var_name}'"
+            pi += 1
 
     if head == "set":
         si = 0
@@ -1088,6 +1127,12 @@ def _check_tokens_dangerous(
         cfg_reason, subcmd, subargs = _parse_git_command(args, env_map)
         if cfg_reason:
             return cfg_reason
+        if subcmd in {"init", "clone"}:
+            for a in subargs:
+                if a == "--":
+                    break
+                if a == "--template" or a.startswith("--template="):
+                    return f"Blocked 'git {subcmd} --template' (can install executable hooks)"
         if subcmd == "config":
             cfg_sub = subargs[0].lower() if subargs and not subargs[0].startswith("-") else ""
             if cfg_sub not in _GIT_CONFIG_READONLY_SUBCMDS and not any(a in _GIT_CONFIG_READONLY_FLAGS for a in subargs):

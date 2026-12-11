@@ -60,7 +60,7 @@ When specialized agents (such as a QA agent, docs agent, or UI agent) collaborat
 ```
 
 - **Local enforcement (`pre_write`):** Add `builtin:role-guard` to `hooks.yaml` (for `claude`, `codex`, `gemini`; `cursor` is rejected because it lacks a blocking `pre_write` hook) and launch the agent with `BATTEN_ROLE=qa` (or pass `--role qa` in `hooks.yaml`).
-- **CI enforcement (`--diff`):** `batten check --diff` pins `roles` to the merge base and verifies every commit's author against their allowed/denied paths using `--diff-merges=remerge` (allowing clean merges while blocking evil merges, conflict resolutions, and `git mv` renames out of protected paths).
+- **CI enforcement (`--diff`):** `batten check --diff` pins `roles` to the merge base and verifies every commit's author metadata against their allowed/denied paths using `--diff-merges=remerge` (allowing clean merges while blocking evil merges, conflict resolutions, and `git mv` renames out of protected paths). Note that Git commit author metadata is unverified unless commits are signed and enforced via branch protection, so pair diff-time `roles` with local `builtin:role-guard` for defense-in-depth.
 
 ### Verify before finishing
 

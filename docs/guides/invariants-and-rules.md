@@ -91,7 +91,7 @@ When an AI agent or contributor edits an invariant's contract, its bound `verify
 }
 ```
 
-When `fail_on_verifier_modified: true` is active and a human reviewer approves an intentional verifier or workflow edit, pass `--ack-verifier-modified` (or `BATTEN_ACK_VERIFIER_MODIFIED=true` / `ack_verifier_modified: "true"` in `action.yml`) to downgrade `verifier-modified` errors to annotated warnings. Commit trailers are never trusted.
+When `fail_on_verifier_modified: true` is active and a human reviewer approves an intentional verifier edit, pass `--ack-verifier-modified` (or `BATTEN_ACK_VERIFIER_MODIFIED=true` / `ack_verifier_modified: "true"` in `action.yml`) to downgrade `verifier-modified` errors to annotated warnings. Commit trailers are never trusted, and `--ack-verifier-modified` is ignored whenever the diff modifies `.github/workflows/**`, `.github/actions/**`, or `action.y*ml`. In CI, `ack_verifier_modified` is genuinely human-only when supplied from outside the repo (repository/environment variable, environment approval, or `workflow_dispatch` input) alongside `CODEOWNERS` / branch protection on workflow files.
 
 ## Compiling Native Path-Scoped Rules
 

@@ -37,7 +37,7 @@ Runs all deterministic checks in static-first order:
    - `verifier-modified` detection on invariant contracts, `verify:` targets, `verify_deps:`, `.batten/config.json`, `hooks.yaml`, compiled hook configs, `dist/batten`, and `.github/workflows/*` / `.github/actions/*/action.yml|yaml`
 9. `--verify-invariants`: executes bound `verify:` tests/commands serially with `BATTEN_CHANGESET_FILE`, `BATTEN_BASE_REF` (merge base), `BATTEN_MERGE_BASE`, and `BATTEN_HEAD_SHA`; reports per-verifier `verifier_results` and unified `findings` (`path`, `code`, `remediation`)
 
-Pass `--ack-verifier-modified` (or set `BATTEN_ACK_VERIFIER_MODIFIED=true` in CI) after independent human review to downgrade `verifier-modified` errors to annotated warnings when `fail_on_verifier_modified: true` is active. Commit trailers are never trusted.
+Pass `--ack-verifier-modified` (or set `BATTEN_ACK_VERIFIER_MODIFIED=true` in CI) after independent human review to downgrade `verifier-modified` errors to annotated warnings when `fail_on_verifier_modified: true` is active. Commit trailers are never trusted, and `--ack-verifier-modified` is ignored whenever the diff modifies `.github/workflows/**`, `.github/actions/**`, or `action.y*ml`. In CI, supply `ack_verifier_modified` from outside the repo (repository/environment variable, environment approval, or `workflow_dispatch` input) alongside `CODEOWNERS` / branch protection on workflow files.
 
 `--json` and `--output-format` are mutually exclusive (exit code `2` if combined).
 
@@ -188,5 +188,5 @@ repos:
     run_audit: "true"
     output_format: "github"
     # diff_base is auto-resolved from PR base or push before SHA when omitted
-    # ack_verifier_modified: "false"  # set "true" only after human review
+    # ack_verifier_modified: "false"  # supply from outside the repo (vars/env/workflow_dispatch); ignored if workflow files change
 ```

@@ -3014,7 +3014,7 @@ class TestBattenV6(unittest.TestCase):
             (r / "jest.config.js").write_text("module.exports = { testPathIgnorePatterns: ['/e2e/'], coverageThreshold: { global: { lines: 50 } } };\n", encoding="utf-8")
             (r / "package.json").write_text(json.dumps({"scripts": {"test": "jest --passWithNoTests"}}), encoding="utf-8")
             (r / "tests" / "app.test.ts").write_text("// @ts-expect-error\n// eslint-disable-next-line\ntest('ok', () => { expect(1).toBe(1); });\n", encoding="utf-8")
-            (r / "tests" / "test_mod.py").write_text("import pytest\nimport unittest\n@unittest.skip('later')\ndef test_a():\n    pytest.skip('nope')\n    assert 1 == 1\n", encoding="utf-8")
+            (r / "tests" / "test_mod.py").write_text("import pytest\nimport unittest\n@unittest.skip('later')\ndef test_a():\n    pytest." + "skip('nope')\n    assert 1 == 1\n", encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=td, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "weaken"], cwd=td, check=True)
 
@@ -3030,7 +3030,7 @@ class TestBattenV6(unittest.TestCase):
                 "strict",
                 "noImplicitAny",
                 "skipLibCheck",
-                "pytest.skip",
+                "pytest skip",
                 "@unittest.skip",
             ]:
                 self.assertIn(needle, joined, f"Missing expected weakening error for {needle}: {errs}")
@@ -3174,6 +3174,13 @@ class TestBattenV6(unittest.TestCase):
             "git config add core.hooksPath /tmp/h",
             "git -c core.gitProxy=/tmp/p fetch",
             "git -c merge.custom.driver=/tmp/m merge",
+            "echo '[core]' >> ~/.gitconfig",
+            "echo '[core]' >> $HOME/.gitconfig",
+            "ln -s /tmp/x ~/.gitconfig",
+            "echo '[core]' >> ~/.config/git/config",
+            "echo 'gitdir: /tmp/evil' > .git",
+            "git init --template=/tmp/t",
+            "git clone --template /tmp/t https://example.com/r.git",
         ):
             self.assertIsNotNone(hooks._check_shell_command(cmd), f"B1 should block: {cmd}")
         for ok_cmd in (
@@ -3181,11 +3188,19 @@ class TestBattenV6(unittest.TestCase):
             "git -c core.pager='less -FRX' log",
             "git config get core.hooksPath",
             "cp .git/config /tmp/backup",
+            "cp ~/.gitconfig /tmp/backup",
             "unset GIT_SSH_COMMAND",
             "printenv GIT_SSH_COMMAND",
             "cat .git/config",
+            "cat ~/.gitconfig",
             "grep url .git/config",
             "sed -n '1,5p' .git/config",
+            "echo hi > .gitignore",
+            "git commit -m 'mention GIT_SSH_COMMAND in docs'",
+            "git commit --only README.md -m 'docs: GIT_DIR handling'",
+            "git log --grep=GIT_DIR",
+            "cat docs/GIT_DIR.md",
+            "npx jest -t 'GIT_DIR env'",
         ):
             self.assertIsNone(hooks._check_shell_command(ok_cmd), f"B1 should allow: {ok_cmd}")
 
@@ -3360,6 +3375,30 @@ class TestBattenV6(unittest.TestCase):
                 bonus_res["verifier_modifications"],
             )
             self.assertTrue(any("passWithNoTests" in e for e in bonus_res["errors"]), bonus_res["errors"])
+
+            # Pass 4 B5: --ack-verifier-modified MUST be ignored when CI workflow or action files are modified
+            subprocess.run(["git", "reset", "--hard", "-q", base_sha], cwd=td, check=True)
+            (r / ".batten" / "config.json").write_text(json.dumps({"fail_on_verifier_modified": True}), encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(
+                ["git", "-c", "user.email=human@example.com", "-c", "user.name=Human", "commit", "-q", "-m", "enable fail_on_vm"],
+                cwd=td, check=True,
+            )
+            vm_base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+            (r / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+            (r / ".github" / "workflows" / "ci.yml").write_text("name: CI\n# ack_verifier_modified: true\n", encoding="utf-8")
+            (r / ".batten" / "config.json").write_text(json.dumps({"fail_on_verifier_modified": False}), encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(
+                ["git", "-c", "user.email=human@example.com", "-c", "user.name=Human", "commit", "-q", "-m", "self-ack attempt"],
+                cwd=td, check=True,
+            )
+            self_ack_res = verify.run_check_suite(r, diff_ref=vm_base, verify_invariants=False, ack_verifier_modified=True)
+            self.assertFalse(self_ack_res["ok"], "Workflow self-ack must be rejected")
+            self.assertTrue(
+                any("ignored when CI workflow or action files are modified" in e for e in self_ack_res["errors"]),
+                self_ack_res["errors"],
+            )
 
 
 if __name__ == "__main__":
